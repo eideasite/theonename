@@ -4,8 +4,10 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   Archive,
+  Braces,
   Bookmark,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock3,
@@ -17,8 +19,11 @@ import {
   MoreVertical,
   House,
   ImagePlus,
+  Link,
   Mic,
+  Minus,
   Pin,
+  Pencil,
   Plus,
   RotateCcw,
   Search,
@@ -38,7 +43,13 @@ import { loadPostDraft, savePostDraft } from '../services/postStorage.js'
 import { estimateBrowserStorage } from '../services/browserStorage.js'
 import { formatDate } from '../utils/formatDate.js'
 import { getArticleExcerpt, getArticleTitle, getWordCount } from '../utils/article.js'
-import { richTextToHtml, richTextToPlainText, sanitizeRichTextHtml } from '../utils/richText.js'
+import {
+  escapeHtml,
+  isSafeRichTextUrl,
+  richTextToHtml,
+  richTextToPlainText,
+  sanitizeRichTextHtml,
+} from '../utils/richText.js'
 import { publishLocally, scheduleLocally } from '../services/publishingService.js'
 import { makeSafeFilename } from '../utils/article.js'
 import { translate } from '../i18n.js'
@@ -96,6 +107,19 @@ const imageInput = ref(null)
 const recognition = ref(null)
 const dictating = ref(false)
 const editorElement = ref(null)
+const articleImageInput = ref(null)
+const formatStyleMenuElement = ref(null)
+const articleEditorSelection = ref(null)
+const mentionRange = ref(null)
+const mentionStartOffset = ref(0)
+const mentionQuery = ref('')
+const mentionPickerOpen = ref(false)
+const mentionActiveIndex = ref(0)
+const mentionPickerPosition = ref({})
+const linkEditorOpen = ref(false)
+const linkUrl = ref('')
+const linkText = ref('')
+const linkInput = ref(null)
 const bodyUndoStack = ref([])
 const bodyRedoStack = ref([])
 let lastEditorBody = ''
@@ -143,12 +167,11 @@ const fontFamilyOptions = [
 ]
 const displayZoomOptions = [
   { value: 'auto', label: 'Auto (100%)', scale: 1 },
-  { value: '50%', label: '50%', scale: 0.5 },
-  { value: '75%', label: '75%', scale: 0.75 },
-  { value: '100%', label: '100%', scale: 1 },
-  { value: '125%', label: '125%', scale: 1.25 },
-  { value: '150%', label: '150%', scale: 1.5 },
-  { value: '200%', label: '200%', scale: 2 },
+  { value: '54%', label: '54%', scale: 0.54 },
+  { value: '87%', label: '87%', scale: 0.87 },
+  { value: '124%', label: '124%', scale: 1.24 },
+  { value: '146%', label: '146%', scale: 1.46 },
+  { value: '187%', label: '187%', scale: 1.87 },
 ]
 function getDisplayZoomOption(value) {
   return displayZoomOptions.find((option) => option.value === value) || displayZoomOptions[0]
@@ -233,6 +256,8 @@ const completedReviewCount = computed(() => {
   const checks = reviewChecksByArticle.value[currentArticle.value?.id] || {}
   return reviewItems.filter((item) => checks[item.key]).length
 })
+const writingIntentOpen = ref(false)
+const reviewChecklistOpen = ref(false)
 
 function loadReviewChecks() {
   try {
@@ -334,6 +359,18 @@ const readAloudLabels = computed(() => ({
   failed: t('Read aloud could not continue. Try another voice or restart playback.'),
 }))
 const profileName = computed(() => workspace.value.profile.name || 'Jeyamohan')
+const mentionCandidates = computed(() => {
+  const names = new Set([profileName.value])
+  const articleBody = currentArticle.value?.body || ''
+  for (const match of articleBody.matchAll(/@([^\s<]+)/g)) names.add(match[1])
+
+  const query = mentionQuery.value.toLocaleLowerCase()
+  const matches = [...names].filter((name) => name.toLocaleLowerCase().includes(query))
+  if (query && !matches.some((name) => name.toLocaleLowerCase() === query)) {
+    matches.push(mentionQuery.value)
+  }
+  return matches.slice(0, 6)
+})
 const browserStorageEstimate = ref({ status: 'idle', usage: 0, quota: 0 })
 const browserStorageUsageRatio = computed(() => browserStorageEstimate.value.quota
   ? Math.min(1, browserStorageEstimate.value.usage / browserStorageEstimate.value.quota)
@@ -409,6 +446,7 @@ watch(page, (currentPage) => {
 
 function updateMobileViewport() {
   mobileViewport.value = mobileViewportQuery.matches
+  if (mobileViewport.value) closeMentionPicker()
   updateVisualKeyboardInset()
 }
 
@@ -852,6 +890,178 @@ function redoEditorBody() {
   restoreEditorBody(bodyRedoStack.value.pop())
 }
 
+function saveEditorSelection() {
+  const selection = window.getSelection()
+  if (!editorElement.value || !selection?.rangeCount) return
+  const range = selection.getRangeAt(0)
+  if (editorElement.value.contains(range.commonAncestorContainer)) {
+    articleEditorSelection.value = range.cloneRange()
+  }
+}
+
+function restoreEditorSelection() {
+  const selection = window.getSelection()
+  const range = articleEditorSelection.value
+  if (!selection || !range || !editorElement.value) return false
+  editorElement.value.focus()
+  selection.removeAllRanges()
+  selection.addRange(range)
+  return true
+}
+
+function closeMentionPicker() {
+  mentionPickerOpen.value = false
+  mentionRange.value = null
+  mentionQuery.value = ''
+  mentionActiveIndex.value = 0
+  mentionPickerPosition.value = {}
+}
+
+function updateMentionPicker() {
+  if (mobileViewport.value || !editorElement.value) {
+    closeMentionPicker()
+    return
+  }
+
+  const selection = window.getSelection()
+  const range = selection?.rangeCount ? selection.getRangeAt(0) : null
+  if (!range || !range.collapsed || range.startContainer.nodeType !== Node.TEXT_NODE
+    || !editorElement.value.contains(range.startContainer)) {
+    closeMentionPicker()
+    return
+  }
+
+  const textBeforeCaret = range.startContainer.textContent.slice(0, range.startOffset)
+  const atIndex = textBeforeCaret.lastIndexOf('@')
+  if (atIndex < 0 || (atIndex > 0 && !/\s/u.test(textBeforeCaret[atIndex - 1]))) {
+    closeMentionPicker()
+    return
+  }
+
+  const query = textBeforeCaret.slice(atIndex + 1)
+  if (/\s|@/u.test(query)) {
+    closeMentionPicker()
+    return
+  }
+
+  mentionQuery.value = query
+  mentionStartOffset.value = atIndex
+  mentionRange.value = range.cloneRange()
+  mentionPickerOpen.value = true
+  mentionActiveIndex.value = 0
+  const caret = range.getBoundingClientRect()
+  const editorBounds = editorElement.value.getBoundingClientRect()
+  const left = Math.min(
+    Math.max(0, caret.left - editorBounds.left),
+    Math.max(0, editorBounds.width - 240),
+  )
+  mentionPickerPosition.value = {
+    left: `${left}px`,
+    top: `${Math.max(0, caret.bottom - editorBounds.top + 4)}px`,
+  }
+}
+
+function onArticleBodyInput(event) {
+  commitBody(event)
+  updateMentionPicker()
+}
+
+function onArticleBodyKeydown(event) {
+  if (!mentionPickerOpen.value || !mentionCandidates.value.length) return
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault()
+    const direction = event.key === 'ArrowDown' ? 1 : -1
+    mentionActiveIndex.value = (mentionActiveIndex.value + direction + mentionCandidates.value.length)
+      % mentionCandidates.value.length
+  } else if (event.key === 'Enter') {
+    event.preventDefault()
+    selectMention(mentionCandidates.value[mentionActiveIndex.value])
+  } else if (event.key === 'Escape') {
+    event.preventDefault()
+    closeMentionPicker()
+  }
+}
+
+function selectMention(name) {
+  const range = mentionRange.value
+  if (!range || range.startContainer.nodeType !== Node.TEXT_NODE || !editorElement.value) return
+  range.setStart(range.startContainer, mentionStartOffset.value)
+  range.deleteContents()
+  const mention = document.createTextNode(`@${name} `)
+  range.insertNode(mention)
+  range.setStartAfter(mention)
+  range.collapse(true)
+  const selection = window.getSelection()
+  selection?.removeAllRanges()
+  selection?.addRange(range)
+  closeMentionPicker()
+  commitBody({ currentTarget: editorElement.value })
+}
+
+function applyBlockStyle(tagName) {
+  restoreEditorSelection()
+  applyFormat('formatBlock', tagName)
+  if (formatStyleMenuElement.value) formatStyleMenuElement.value.open = false
+}
+
+async function openArticleLinkEditor() {
+  if (linkEditorOpen.value) {
+    linkEditorOpen.value = false
+    return
+  }
+  linkText.value = articleEditorSelection.value?.toString().trim() || ''
+  linkUrl.value = ''
+  linkEditorOpen.value = true
+  await nextTick()
+  linkInput.value?.focus()
+}
+
+function confirmArticleLink() {
+  const url = linkUrl.value.trim()
+  if (!url) return
+  if (!isSafeRichTextUrl(url)) {
+    showMessage(t('Enter a valid HTTP, HTTPS, or email link.'), 'warning')
+    return
+  }
+
+  restoreEditorSelection()
+  if (linkText.value) {
+    document.execCommand('createLink', false, url)
+  } else {
+    const escapedUrl = escapeHtml(url)
+    document.execCommand('insertHTML', false, `<a href="${escapedUrl}">${escapedUrl}</a>`)
+  }
+  if (editorElement.value) commitBody({ currentTarget: editorElement.value })
+  linkEditorOpen.value = false
+  linkUrl.value = ''
+  linkText.value = ''
+}
+
+function openArticleImagePicker() {
+  saveEditorSelection()
+  articleImageInput.value?.click()
+}
+
+function handleArticleImage(event) {
+  const file = event.target.files?.[0]
+  event.target.value = ''
+  if (!file) return
+  if (!['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(file.type)
+    || file.size > 4 * 1024 * 1024) {
+    showMessage(t('Choose a PNG, JPEG, GIF, or WebP image up to 4 MB.'), 'warning')
+    return
+  }
+
+  const reader = new FileReader()
+  reader.onload = () => {
+    restoreEditorSelection()
+    document.execCommand('insertImage', false, String(reader.result))
+    if (editorElement.value) commitBody({ currentTarget: editorElement.value })
+  }
+  reader.onerror = () => showMessage(t('Could not read that image.'), 'error')
+  reader.readAsDataURL(file)
+}
+
 function applyFormat(command, value = null) {
   editorElement.value?.focus()
   document.execCommand(command, false, value)
@@ -1229,6 +1439,10 @@ onBeforeUnmount(() => {
             type="button"
             @click="editPost(post)"
           >
+            <Pencil
+              :size="16"
+              aria-hidden="true"
+            />
             {{ t('Edit post') }}
           </button>
         </div>
@@ -1645,26 +1859,64 @@ onBeforeUnmount(() => {
       </div>
     </div>
     <template v-if="currentArticle">
-      <details class="writing-intention-prompt">
-        <summary>{{ t('Write with good intent') }}</summary>
-        <strong>{{ t('Choose to do good') }}</strong>
-        <p>{{ t('Before you begin, consider how this writing could help someone.') }}</p>
-      </details>
-      <details class="editor-review-checklist">
-        <summary>{{ t('Review before publishing') }} · {{ completedReviewCount }}/{{ reviewItems.length }}</summary>
-        <p>{{ t('A quick quality check before you publish locally.') }}</p>
-        <label
-          v-for="item in reviewItems"
-          :key="item.key"
-        >
-          <input
-            type="checkbox"
-            :checked="Boolean(reviewChecksByArticle[currentArticle.id]?.[item.key])"
-            @change="setReviewCheck(item.key, $event.target.checked)"
+      <section class="writing-intention-prompt">
+        <div class="editor-info-heading">
+          <strong>{{ t('Write with good intent') }}</strong>
+          <button
+            class="editor-info-button"
+            type="button"
+            :aria-label="t(writingIntentOpen ? 'Hide writing guidance' : 'Show writing guidance')"
+            :aria-expanded="writingIntentOpen"
+            aria-controls="writing-intention-content"
+            :title="t(writingIntentOpen ? 'Hide writing guidance' : 'Show writing guidance')"
+            @click="writingIntentOpen = !writingIntentOpen"
           >
-          <span>{{ t(item.label) }}</span>
-        </label>
-      </details>
+            <span aria-hidden="true">i</span>
+          </button>
+        </div>
+        <div
+          v-if="writingIntentOpen"
+          id="writing-intention-content"
+          class="editor-info-content"
+        >
+          <strong>{{ t('Choose to do good') }}</strong>
+          <p>{{ t('Before you begin, consider how this writing could help someone.') }}</p>
+        </div>
+      </section>
+      <section class="editor-review-checklist">
+        <div class="editor-info-heading">
+          <strong>{{ t('Review before publishing') }} · {{ completedReviewCount }}/{{ reviewItems.length }}</strong>
+          <button
+            class="editor-info-button"
+            type="button"
+            :aria-label="t(reviewChecklistOpen ? 'Hide review checklist' : 'Show review checklist')"
+            :aria-expanded="reviewChecklistOpen"
+            aria-controls="review-checklist-content"
+            :title="t(reviewChecklistOpen ? 'Hide review checklist' : 'Show review checklist')"
+            @click="reviewChecklistOpen = !reviewChecklistOpen"
+          >
+            <span aria-hidden="true">i</span>
+          </button>
+        </div>
+        <div
+          v-if="reviewChecklistOpen"
+          id="review-checklist-content"
+          class="editor-info-content"
+        >
+          <p>{{ t('A quick quality check before you publish locally.') }}</p>
+          <label
+            v-for="item in reviewItems"
+            :key="item.key"
+          >
+            <input
+              type="checkbox"
+              :checked="Boolean(reviewChecksByArticle[currentArticle.id]?.[item.key])"
+              @change="setReviewCheck(item.key, $event.target.checked)"
+            >
+            <span>{{ t(item.label) }}</span>
+          </label>
+        </div>
+      </section>
       <section class="surface-card editor-card">
         <div class="editor-status">
           <span class="local-badge">{{ t(currentArticle.status) }}</span><span>{{ wordCount }} {{ t('words') }} · {{ t('Updated:') }} {{ articleDate(currentArticle) }}</span>
@@ -1677,14 +1929,50 @@ onBeforeUnmount(() => {
           id="article-title"
           class="article-title-input"
           :value="currentArticle.title"
-          :placeholder="t('Write an article title...')"
+          :placeholder="t(mobileViewport ? 'Write an article title...' : 'Title')"
           maxlength="200"
           @input="updateArticle(currentArticle.id, { title: $event.target.value })"
         >
         <div
           class="format-toolbar"
+          role="toolbar"
           :aria-label="t('Text formatting options')"
         >
+          <details
+            ref="formatStyleMenuElement"
+            class="format-style-menu desktop-format-control"
+          >
+            <summary
+              :aria-label="t('Text style')"
+              @mousedown.prevent="saveEditorSelection"
+            >
+              {{ t('Style') }}
+              <ChevronDown
+                :size="14"
+                aria-hidden="true"
+              />
+            </summary>
+            <div class="format-style-menu-panel">
+              <button
+                type="button"
+                @click="applyBlockStyle('p')"
+              >
+                {{ t('Normal') }}
+              </button>
+              <button
+                type="button"
+                @click="applyBlockStyle('h2')"
+              >
+                {{ t('Heading') }}
+              </button>
+              <button
+                type="button"
+                @click="applyBlockStyle('h3')"
+              >
+                {{ t('Subheading') }}
+              </button>
+            </div>
+          </details>
           <button
             type="button"
             :aria-label="t('Undo')"
@@ -1738,17 +2026,138 @@ onBeforeUnmount(() => {
           >
             Quote
           </button>
+          <button
+            class="desktop-format-control"
+            type="button"
+            :aria-label="t('Code block')"
+            :title="t('Code block')"
+            @mousedown.prevent="saveEditorSelection"
+            @click="applyFormat('formatBlock', 'pre')"
+          >
+            <Braces
+              :size="17"
+              aria-hidden="true"
+            />
+          </button>
+          <button
+            class="desktop-format-control"
+            type="button"
+            :aria-label="t('Horizontal line')"
+            :title="t('Horizontal line')"
+            @mousedown.prevent="saveEditorSelection"
+            @click="applyFormat('insertHorizontalRule')"
+          >
+            <Minus
+              :size="17"
+              aria-hidden="true"
+            />
+          </button>
+          <button
+            class="desktop-format-control"
+            type="button"
+            :aria-label="t('Insert link')"
+            :title="t('Insert link')"
+            @mousedown.prevent="saveEditorSelection"
+            @click="openArticleLinkEditor"
+          >
+            <Link
+              :size="17"
+              aria-hidden="true"
+            />
+          </button>
+          <button
+            class="desktop-format-control"
+            type="button"
+            :aria-label="t('Insert image')"
+            :title="t('Insert image')"
+            @mousedown.prevent="saveEditorSelection"
+            @click="openArticleImagePicker"
+          >
+            <ImagePlus
+              :size="17"
+              aria-hidden="true"
+            />
+          </button>
+          <form
+            v-if="linkEditorOpen"
+            class="article-link-editor"
+            :aria-label="t('Insert link')"
+            @submit.prevent="confirmArticleLink"
+          >
+            <label for="article-link-url">{{ t('Enter a link URL') }}</label>
+            <input
+              id="article-link-url"
+              ref="linkInput"
+              v-model="linkUrl"
+              type="text"
+              inputmode="url"
+              autocomplete="url"
+              placeholder="https://example.com"
+              required
+              @keydown.esc="linkEditorOpen = false"
+            >
+            <div class="article-link-editor-actions">
+              <button
+                type="button"
+                @click="linkEditorOpen = false"
+              >
+                {{ t('Cancel') }}
+              </button>
+              <button
+                class="button-primary"
+                type="submit"
+              >
+                {{ t('Insert') }}
+              </button>
+            </div>
+          </form>
         </div>
-        <div
-          ref="editorElement"
-          class="article-body-editor"
-          contenteditable="true"
-          role="textbox"
-          :aria-label="t('Article body')"
-          aria-multiline="true"
-          :data-placeholder="t('Start writing your article here...')"
-          @input="commitBody"
-        />
+        <div class="article-body-editing-area">
+          <div
+            id="article-body-editor"
+            ref="editorElement"
+            class="article-body-editor"
+            contenteditable="true"
+            role="textbox"
+            :aria-label="t('Article body')"
+            :aria-autocomplete="mobileViewport ? null : 'list'"
+            :aria-expanded="!mobileViewport && mentionPickerOpen"
+            :aria-controls="mentionPickerOpen ? 'article-mention-options' : null"
+            :aria-activedescendant="mentionPickerOpen ? `article-mention-option-${mentionActiveIndex}` : null"
+            aria-multiline="true"
+            :data-placeholder="t(mobileViewport ? 'Start writing your article here...' : 'Write here. You can also include @mentions.')"
+            @input="onArticleBodyInput"
+            @keydown="onArticleBodyKeydown"
+          />
+          <div
+            v-if="mentionPickerOpen && mentionCandidates.length"
+            id="article-mention-options"
+            class="article-mention-picker"
+            role="listbox"
+            :aria-label="t('Mention suggestions')"
+            :style="mentionPickerPosition"
+          >
+            <button
+              v-for="(candidate, index) in mentionCandidates"
+              :id="`article-mention-option-${index}`"
+              :key="candidate"
+              type="button"
+              role="option"
+              :aria-selected="index === mentionActiveIndex"
+              @mousedown.prevent
+              @click="selectMention(candidate)"
+            >
+              @{{ candidate }}
+            </button>
+          </div>
+          <input
+            ref="articleImageInput"
+            type="file"
+            accept="image/png,image/jpeg,image/gif,image/webp"
+            hidden
+            @change="handleArticleImage"
+          >
+        </div>
         <ReadAloudControls
           :text="readAloudText"
           :language="language"

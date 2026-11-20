@@ -350,7 +350,7 @@ onUnmounted(() => {
         :error-label="t('Could not open Google Search. Allow pop-ups, then try again.')"
         :loading-label="t('Searching Google...')"
         :success-label="t('Opened Google AI Mode with your query.')"
-        :submit-label="t('Search')"
+        :submit-label="t('Search AI')"
       />
       <div class="header-tools">
         <span class="header-greeting">{{ profileName }}</span>
@@ -615,7 +615,7 @@ onUnmounted(() => {
           :error-label="t('Could not open Google Search. Allow pop-ups, then try again.')"
           :loading-label="t('Searching Google...')"
           :success-label="t('Opened Google AI Mode with your query.')"
-          :submit-label="t('Search')"
+          :submit-label="t('Search AI')"
         />
         <div
           v-if="route.name !== 'compose' && route.name !== 'privacy-policy'"
@@ -702,7 +702,7 @@ onUnmounted(() => {
                 :to="{ name: 'privacy-policy' }"
               >{{ t('Privacy Policy') }}</RouterLink>
             </nav>
-            <span class="footer-copyright">© {{ new Date().getFullYear() }} Jeyamohan Manoharan. {{ t('All rights reserved.') }}</span>
+            <span class="footer-copyright">© {{ new Date().getFullYear() }} Jeyamohan Manoharan. {{ t('All rights reserved.') }} Version 1.2.3(1)</span>
           </div>
         </footer>
       </main>

@@ -170,11 +170,11 @@ const contents = [
 
       <section id="project-note">
         <h2>10. About this project</h2>
-        <p><strong>Creator’s original writing (reproduced unchanged):</strong></p>
+        <p><strong>Creator’s original writing (rewritten for clarity):</strong></p>
         <blockquote class="privacy-policy-quote privacy-policy-original-quote">
-          Frameworks are huge network over the earth that have sattilite connection starlink connection ultra waves connection maxmium power unit by multiple dimenssion of power reality in the modern world update by one person pen and name by its power ; he have the true dedciation and work way canvas to executive any victicms thourgh all over the world by internationl connection of multiple layer through every device feed in moden world
+          Frameworks are vast networks across the world, connected through satellites, Starlink, and advanced wireless technologies. In the modern world, powerful systems and engineering mechanisms work across multiple layers and dimensions to connect devices globally. One person’s ideas, writing, name, dedication, and hard work can provide a canvas for turning visions into reality and reaching people worldwide.
         </blockquote>
-        <p>This is the creator’s personal writing. The app’s actual data and network practices are described in the sections above.</p>
+        <p>This rewrite preserves the creator’s ideas in clear US English and uses general engineering terminology without claiming compliance with a specific UK standard. The app’s actual data and network practices are described in the sections above.</p>
       </section>
 
       <section id="contact">

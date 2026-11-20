@@ -133,7 +133,7 @@ function submitSearch() {
       />
     </button>
     <button
-      class="search-query-action"
+      class="search-query-action search-edit-action"
       type="button"
       :aria-label="props.editLabel"
       :title="props.editLabel"

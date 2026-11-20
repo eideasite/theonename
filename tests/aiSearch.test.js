@@ -27,9 +27,10 @@ test('AI tab launch hands off the exact prompt in a URL fragment and copies once
 
   const result = await openAiProviderTabs(prompt, [AI_PROVIDERS[0]])
 
-  assert.deepEqual(result, { opened: 1, total: 1, copied: true })
+  assert.deepEqual(result, { opened: 1, total: 1, copied: true, imageIncluded: false })
   assert.equal(new URL(openedUrls[0]).origin, 'https://gemini.google.com')
-  assert.equal(new URLSearchParams(new URL(openedUrls[0]).hash.slice(1)).get('jeyamohan_prompt'), prompt)
+  const payload = JSON.parse(new URLSearchParams(new URL(openedUrls[0]).hash.slice(1)).get('jeyamohan_payload'))
+  assert.deepEqual(payload, { version: 1, prompt, image: null })
   assert.deepEqual(copiedText, [prompt])
 })
 
@@ -38,7 +39,7 @@ test('AI tab launch keeps successful tabs when one popup is blocked', async () =
 
   const result = await openAiProviderTabs('hello')
 
-  assert.deepEqual(result, { opened: 2, total: 3, copied: true })
+  assert.deepEqual(result, { opened: 2, total: 3, copied: true, imageIncluded: false })
   assert.equal(openedUrls.length, 3)
 })
 
@@ -56,7 +57,7 @@ test('AI tab launch times out clipboard access instead of waiting forever', asyn
 
   const result = await openAiProviderTabs('hello', [AI_PROVIDERS[0]])
 
-  assert.deepEqual(result, { opened: 1, total: 1, copied: false })
+  assert.deepEqual(result, { opened: 1, total: 1, copied: false, imageIncluded: false })
 })
 
 test('Google AI search opens Google Search AI Mode with the exact query', () => {
