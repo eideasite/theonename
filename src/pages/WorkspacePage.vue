@@ -6,25 +6,30 @@ import {
   Archive,
   Braces,
   Bookmark,
+  CalendarDays,
   Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock3,
   Copy,
+  Cog,
   ExternalLink,
   FilePlus2,
   Maximize2,
   Minimize2,
-  MoreVertical,
+  Music2,
   House,
   ImagePlus,
+  Languages,
   Link,
   Mic,
   Minus,
   Pin,
   Pencil,
+  Pipette,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   Send,
@@ -35,7 +40,12 @@ import {
   Redo2,
   X,
 } from 'lucide-vue-next'
-import { useWorkspace } from '../stores/workspace.js'
+import {
+  NAV_ICON_SHAPES,
+  NAV_LABEL_MODES,
+  NAV_LAYOUT_SIZES,
+  useWorkspace,
+} from '../stores/workspace.js'
 import { articleCanPublish } from '../utils/validation.js'
 import { createId } from '../utils/createId.js'
 import { createArticleHighlight, createHighlightCollection } from '../services/highlightStorage.js'
@@ -59,6 +69,30 @@ import AiProviderPicker from '../components/common/AiProviderPicker.vue'
 import ReadAloudControls from '../components/common/ReadAloudControls.vue'
 import ProfileAvatar from '../components/common/ProfileAvatar.vue'
 import { AI_PROVIDERS, openAiProviderTabs } from '../services/aiSearch.js'
+import { translatePostText } from '../services/wordTranslation.js'
+import { pairTranslationSentences } from '../utils/sentenceTranslation.js'
+import { APP_LANGUAGES, getAppLanguage, getTranslationLanguage } from '../utils/languages.js'
+import { APP_THEME_OPTIONS } from '../utils/themes.js'
+import { sanitizeProfileName, sanitizeProfileText } from '../utils/privacy.js'
+import { summarizeLocally } from '../services/localSummarizer.js'
+import {
+  appendProfileHistoryEntry,
+  filterProfileHistory,
+  loadProfileHistory,
+} from '../services/profileHistoryStorage.js'
+import { loadDeviceVisitHistory } from '../services/deviceVisitHistory.js'
+import { userFacingError } from '../utils/userFacingError.js'
+import {
+  isBackgroundMusicPlaying,
+  setBackgroundMusicVolume,
+  startBackgroundMusic,
+  stopBackgroundMusic,
+} from '../services/backgroundMusic.js'
+import {
+  disableDailyRefresh,
+  enableDailyRefresh,
+  isDailyRefreshEnabled,
+} from '../services/dailyRefreshScheduler.js'
 
 const route = useRoute()
 const router = useRouter()
@@ -66,10 +100,17 @@ const {
   workspace,
   posts,
   highlights,
+  highlightsReady,
   bookmarkedIds,
   shortcutIds,
   language,
   theme,
+  accentColor,
+  navLayoutSize,
+  navIconShape,
+  navLabelMode,
+  backgroundMusicVolume,
+  profileColorOptions,
   updateArticle,
   createNewArticle,
   discardArticle,
@@ -89,8 +130,21 @@ try {
   postDraftStorageError.value = true
 }
 const postText = ref(initialPostDraft)
+const postSummary = ref('')
+const summarizedPostSource = ref('')
+const savingPostSummary = ref(false)
+const backgroundMusicBusy = ref(false)
+const dailyRefreshBusy = ref(false)
+const dailyRefreshEnabled = ref(false)
+const dailyRefreshError = ref('')
+const postTranslations = ref({})
+const translatingPostIds = ref([])
 watch(postText, (text) => {
   postDraftStorageError.value = !savePostDraft(text)
+  if (postSummary.value && text !== summarizedPostSource.value) {
+    postSummary.value = ''
+    summarizedPostSource.value = ''
+  }
 }, { flush: 'sync' })
 const postImage = ref(null)
 const editingPost = ref(null)
@@ -98,8 +152,8 @@ const postEditText = ref('')
 const postEditImage = ref(null)
 const activePostText = computed(() => editingPost.value ? postEditText.value : postText.value)
 const activePostImage = computed(() => editingPost.value ? postEditImage.value : postImage.value)
-const postMenuId = ref('')
 const postSaving = ref(false)
+const POST_LOADING_DURATION_MS = 3000
 const postDialogOpen = ref(false)
 const postTextArea = ref(null)
 const emojiPickerOpen = ref(false)
@@ -132,16 +186,40 @@ const selectedCollectionId = ref('')
 const highlightManagerView = ref('closed')
 const highlightDraft = ref(null)
 const highlightPreview = ref(null)
+const highlightPreviewIndex = ref(0)
+const highlightPreviewTouchStartX = ref(null)
 const highlightImageInput = ref(null)
 const highlightPhotosLoading = ref(false)
 const profileForm = ref({ ...workspace.value.profile })
-watch(profileForm, (profile) => {
-  const currentProfile = workspace.value.profile
-  if (profile.name === currentProfile.name
-    && profile.bio === currentProfile.bio
-    && profile.avatar === currentProfile.avatar) return
-  workspace.value.profile = { ...profile }
-}, { deep: true, flush: 'sync' })
+const savedProfileSnapshot = ref({ ...workspace.value.profile })
+const profileHistory = ref([])
+const profileHistoryError = ref('')
+const profileHistorySearch = ref('')
+const profileHistoryField = ref('all')
+const profileHistoryFromDate = ref('')
+const profileHistoryToDate = ref('')
+const deviceVisitHistory = ref([])
+const deviceVisitHistoryError = ref('')
+const profileHistoryFieldLabels = {
+  name: 'Name',
+  bio: 'Introduction',
+  avatar: 'Avatar',
+}
+try {
+  profileHistory.value = loadProfileHistory()
+} catch {
+  profileHistoryError.value = 'Could not load profile change history from this browser.'
+}
+try {
+  deviceVisitHistory.value = loadDeviceVisitHistory()
+} catch {
+  deviceVisitHistoryError.value = 'Could not load device visit history from this browser.'
+}
+try {
+  dailyRefreshEnabled.value = isDailyRefreshEnabled()
+} catch (error) {
+  dailyRefreshError.value = userFacingError(error, 'Could not read the refresh setting. Try again.')
+}
 const externalAiPrompt = ref('')
 const externalAiImage = ref(null)
 const externalAiImageHelperEnabled = ref(false)
@@ -158,13 +236,79 @@ const oneHandMode = ref(initialOneHandPreferences.enabled)
 const oneHandSide = ref(initialOneHandPreferences.side)
 const visualKeyboardInset = ref(0)
 const oneHandStyle = computed(() => ({ '--keyboard-inset': `${visualKeyboardInset.value}px` }))
-const avatarOptions = ['✍️', '🙂', '😊', '🌿', '📚', '✨', '🖋️']
-const fontFamilyOptions = [
-  { value: 'inter', label: 'Inter', css: "'Inter', 'Noto Sans Tamil', 'Latha', 'Nirmala UI', system-ui, sans-serif" },
-  { value: 'times-new-roman', label: 'Times New Roman', css: "'Times New Roman', 'Noto Sans Tamil', 'Latha', 'Nirmala UI', serif" },
-  { value: 'arial', label: 'Arial', css: "Arial, 'Noto Sans Tamil', 'Latha', 'Nirmala UI', sans-serif" },
-  { value: 'open-sans', label: 'Open Sans', css: "'Open Sans', 'Noto Sans Tamil', 'Latha', 'Nirmala UI', sans-serif" },
+const avatarOptions = [
+  { value: String.fromCodePoint(0x270d, 0xfe0f), background: '#e5e9f2' },
+  { value: String.fromCodePoint(0x1f98c), background: '#d2f3eb' },
+  { value: String.fromCodePoint(0x1f98a), background: '#fff0a8' },
+  { value: String.fromCodePoint(0x1f996), background: '#dcebe5' },
+  { value: String.fromCodePoint(0x1f418), background: '#ffd0d5' },
+  { value: String.fromCodePoint(0x1f99c), background: '#ffe1d8' },
+  { value: String.fromCodePoint(0x1f412), background: '#fff0a8' },
+  { value: String.fromCodePoint(0x1f43c), background: '#dfb1ee' },
+  { value: String.fromCodePoint(0x1f427), background: '#f4c7bc' },
+  { value: String.fromCodePoint(0x1f984), background: '#3972ec' },
+  { value: String.fromCodePoint(0x1f407), background: '#10bed0' },
+  { value: String.fromCodePoint(0x1f999), background: '#e3e3e3' },
+  { value: String.fromCodePoint(0x1f3c0), background: '#b7e9ef' },
+  { value: String.fromCodePoint(0x1f6b2), background: '#4685ed' },
+  { value: String.fromCodePoint(0x1f426), background: '#c9cce7' },
+  { value: String.fromCodePoint(0x1f9c0), background: '#a773ec' },
+  { value: String.fromCodePoint(0x1f3c8), background: '#dbea82' },
+  { value: String.fromCodePoint(0x1f363), background: '#0bc3aa' },
+  { value: String.fromCodePoint(0x1f576, 0xfe0f), background: '#f2b8c8' },
+  { value: String.fromCodePoint(0x1f3a7), background: '#36c6d5' },
+  { value: String.fromCodePoint(0x231a), background: '#ff7138' },
+  { value: String.fromCodePoint(0x1f4bf), background: '#12152a' },
+  { value: String.fromCodePoint(0x1f951), background: '#b76bc8' },
+  { value: String.fromCodePoint(0x1f3b5), background: '#fff' },
+  { value: String.fromCodePoint(0x1f366), background: '#f5b3c2' },
+  { value: String.fromCodePoint(0x1f48e), background: '#56c3ed' },
+  { value: String.fromCodePoint(0x1f349), background: '#04a88e' },
+  { value: String.fromCodePoint(0x1f3e0), background: '#ffd400' },
+  { value: String.fromCodePoint(0x1f3bc), background: '#a879ed' },
+  { value: String.fromCodePoint(0x1f9e9), background: '#4387ec' },
+  { value: String.fromCodePoint(0x1f7e6), background: '#dceaff' },
+  { value: String.fromCodePoint(0x1f7e9), background: '#d8f4e2' },
+  { value: String.fromCodePoint(0x1f7e8), background: '#fff1bf' },
+  { value: String.fromCodePoint(0x1f7e5), background: '#ffe0e0' },
+  { value: String.fromCodePoint(0x1f9e2), background: '#d9ebff' },
+  { value: String.fromCodePoint(0x1f455), background: '#e8e2f6' },
 ]
+const customAccentColor = computed({
+  get: () => /^#[\da-f]{6}$/i.test(accentColor.value) ? accentColor.value : '#f5b400',
+  set: (value) => { accentColor.value = value },
+})
+const navigationLayoutOptions = [
+  { value: 'normal', label: 'Normal', previewSize: 16 },
+  { value: 'medium', label: 'Medium', previewSize: 19 },
+  { value: 'large', label: 'Large', previewSize: 22 },
+  { value: 'xl', label: 'XL', previewSize: 25 },
+]
+const navigationShapeLabels = {
+  circle: 'Circle',
+  rounded: 'Rounded',
+  squircle: 'Squircle',
+  flower: 'Flower',
+}
+const navigationLabelOptions = [
+  { value: 'show', label: 'Show names' },
+  { value: 'icons-only', label: 'Icons only' },
+]
+const desktopShortcutInstalled = ref(window.matchMedia('(display-mode: standalone)').matches)
+let installPromptEvent = null
+const fontFamilyOptions = [
+  { value: 'inter', label: 'Inter', css: "'Inter', system-ui, sans-serif" },
+  { value: 'system-ui', label: 'System UI', css: 'system-ui, sans-serif' },
+  { value: 'open-sans', label: 'Open Sans', css: "'Open Sans', system-ui, sans-serif" },
+  { value: 'arial', label: 'Arial', css: 'Arial, sans-serif' },
+  { value: 'times-new-roman', label: 'Times New Roman', css: "'Times New Roman', serif" },
+  { value: 'georgia', label: 'Georgia', css: 'Georgia, serif' },
+  { value: 'consolas', label: 'Consolas', css: "Consolas, 'Courier New', monospace" },
+  { value: 'system-monospace', label: 'System monospace', css: "ui-monospace, SFMono-Regular, Consolas, monospace" },
+]
+const serifFontOptions = fontFamilyOptions.filter((option) => ['times-new-roman', 'georgia'].includes(option.value))
+const sansSerifFontOptions = fontFamilyOptions.filter((option) => ['inter', 'system-ui', 'open-sans', 'arial'].includes(option.value))
+const fixedWidthFontOptions = fontFamilyOptions.filter((option) => ['consolas', 'system-monospace'].includes(option.value))
 const displayZoomOptions = [
   { value: 'auto', label: 'Auto (100%)', scale: 1 },
   { value: '54%', label: '54%', scale: 0.54 },
@@ -176,13 +320,17 @@ const displayZoomOptions = [
 function getDisplayZoomOption(value) {
   return displayZoomOptions.find((option) => option.value === value) || displayZoomOptions[0]
 }
-function getFontFamilyOption(value) {
-  return fontFamilyOptions.find((option) => option.value === value) || fontFamilyOptions[0]
+function getFontFamilyOption(value, options = fontFamilyOptions) {
+  return options.find((option) => option.value === value) || options[0]
 }
 const accessibility = ref({
   displayZoom: 'auto',
   fontScale: 1,
-  fontFamily: 'inter',
+  minimumFontSize: 0,
+  standardFont: 'inter',
+  serifFont: 'times-new-roman',
+  sansSerifFont: 'system-ui',
+  fixedWidthFont: 'consolas',
   boldText: false,
   outlineText: false,
   highContrast: false,
@@ -211,7 +359,13 @@ try {
     accessibility.value = {
       displayZoom: getDisplayZoomOption(savedAccessibility.displayZoom).value,
       fontScale: Number.isFinite(savedAccessibility.fontScale) ? Math.min(1.3, Math.max(0.9, savedAccessibility.fontScale)) : 1,
-      fontFamily: getFontFamilyOption(savedAccessibility.fontFamily).value,
+      minimumFontSize: Number.isFinite(savedAccessibility.minimumFontSize)
+        ? Math.min(22, Math.max(0, savedAccessibility.minimumFontSize))
+        : 0,
+      standardFont: getFontFamilyOption(savedAccessibility.standardFont || savedAccessibility.fontFamily).value,
+      serifFont: getFontFamilyOption(savedAccessibility.serifFont, serifFontOptions).value,
+      sansSerifFont: getFontFamilyOption(savedAccessibility.sansSerifFont, sansSerifFontOptions).value,
+      fixedWidthFont: getFontFamilyOption(savedAccessibility.fixedWidthFont, fixedWidthFontOptions).value,
       boldText: savedAccessibility.boldText === true,
       outlineText: savedAccessibility.outlineText === true,
       highContrast: savedAccessibility.highContrast === true,
@@ -227,7 +381,11 @@ try {
   accessibility.value = {
     displayZoom: 'auto',
     fontScale: 1,
-    fontFamily: 'inter',
+    minimumFontSize: 0,
+    standardFont: 'inter',
+    serifFont: 'times-new-roman',
+    sansSerifFont: 'system-ui',
+    fixedWidthFont: 'consolas',
     boldText: false,
     outlineText: false,
     highContrast: false,
@@ -239,6 +397,33 @@ try {
 }
 
 const page = computed(() => String(route.name || 'not-found'))
+const homeWelcomeCollapsed = ref(false)
+let homeWelcomeCollapseTimer
+
+function scheduleHomeWelcomeCollapse() {
+  window.clearTimeout(homeWelcomeCollapseTimer)
+  homeWelcomeCollapsed.value = false
+  homeWelcomeCollapseTimer = window.setTimeout(() => {
+    homeWelcomeCollapsed.value = true
+  }, 3000)
+}
+
+function minimizeHomeWelcome() {
+  window.clearTimeout(homeWelcomeCollapseTimer)
+  homeWelcomeCollapsed.value = true
+}
+
+function maximizeHomeWelcome() {
+  window.clearTimeout(homeWelcomeCollapseTimer)
+  homeWelcomeCollapsed.value = false
+}
+
+watch(page, (value) => {
+  window.clearTimeout(homeWelcomeCollapseTimer)
+  homeWelcomeCollapsed.value = false
+  if (value === 'compose') scheduleHomeWelcomeCollapse()
+})
+
 const FOCUS_MODE_STORAGE_KEY = 'jeyamohan-focus-mode-v1'
 const focusMode = ref(false)
 try {
@@ -340,7 +525,7 @@ const visibleArticles = computed(() => {
 })
 const articleBodyText = computed(() => getArticleExcerpt(currentArticle.value?.body || '', 240))
 const wordCount = computed(() => getWordCount(currentArticle.value?.body || ''))
-const dateLocale = computed(() => language.value === 'ta' ? 'ta-IN' : 'en-GB')
+const dateLocale = computed(() => getAppLanguage(language.value).locale)
 const t = (text) => translate(text, language.value)
 const readAloudLabels = computed(() => ({
   readAloud: t('Read aloud'),
@@ -358,7 +543,17 @@ const readAloudLabels = computed(() => ({
   unsupported: t('Text-to-speech is not supported by this browser.'),
   failed: t('Read aloud could not continue. Try another voice or restart playback.'),
 }))
-const profileName = computed(() => workspace.value.profile.name || 'Jeyamohan')
+const profileName = computed(() => workspace.value.profile.name || 'Writer')
+const filteredProfileHistory = computed(() => filterProfileHistory(profileHistory.value, {
+  search: profileHistorySearch.value,
+  field: profileHistoryField.value,
+  fromDate: profileHistoryFromDate.value,
+  toDate: profileHistoryToDate.value,
+}))
+const mobileDeviceVisits = computed(() => deviceVisitHistory.value
+  .filter((visit) => visit.deviceType === 'mobile'))
+const webDeviceVisits = computed(() => deviceVisitHistory.value
+  .filter((visit) => visit.deviceType === 'web'))
 const mentionCandidates = computed(() => {
   const names = new Set([profileName.value])
   const articleBody = currentArticle.value?.body || ''
@@ -397,8 +592,12 @@ async function refreshBrowserStorageEstimate() {
 
 watch(accessibility, (settings) => {
   document.documentElement.style.setProperty('--app-font-scale', String(settings.fontScale))
+  document.documentElement.style.setProperty('--app-min-font-size', `${settings.minimumFontSize}px`)
   document.documentElement.style.setProperty('--app-display-scale', String(getDisplayZoomOption(settings.displayZoom).scale))
-  document.documentElement.style.setProperty('--app-font-family', getFontFamilyOption(settings.fontFamily).css)
+  document.documentElement.style.setProperty('--app-font-family', getFontFamilyOption(settings.standardFont).css)
+  document.documentElement.style.setProperty('--app-serif-font-family', getFontFamilyOption(settings.serifFont, serifFontOptions).css)
+  document.documentElement.style.setProperty('--app-sans-font-family', getFontFamilyOption(settings.sansSerifFont, sansSerifFontOptions).css)
+  document.documentElement.style.setProperty('--app-fixed-font-family', getFontFamilyOption(settings.fixedWidthFont, fixedWidthFontOptions).css)
   document.documentElement.classList.toggle('accessibility-bold', settings.boldText)
   document.documentElement.classList.toggle('accessibility-outline', settings.outlineText)
   document.documentElement.classList.toggle('accessibility-high-contrast', settings.highContrast)
@@ -496,7 +695,7 @@ async function handleExternalAiImage(event) {
     return
   }
   if (file.size > 10 * 1024 * 1024) {
-    externalAiImageError.value = 'Choose an image smaller than 10 MB.'
+    externalAiImageError.value = 'Choose an image that is 10 MB or smaller.'
     return
   }
   try {
@@ -610,6 +809,135 @@ async function copyPost(post) {
   }
 }
 
+async function translatePost(post) {
+  if (!post.text || translatingPostIds.value.includes(post.id)) return
+  translatingPostIds.value = [...translatingPostIds.value, post.id]
+  postTranslations.value = {
+    ...postTranslations.value,
+    [post.id]: { translation: '', engine: '', loading: true },
+  }
+  try {
+    const result = await translatePostText(post.text, getTranslationLanguage(language.value), {
+      onStatus: (status) => {
+        postTranslations.value = {
+          ...postTranslations.value,
+          [post.id]: {
+            ...postTranslations.value[post.id],
+            ...status,
+            loading: true,
+          },
+        }
+      },
+    })
+    postTranslations.value = {
+      ...postTranslations.value,
+      [post.id]: {
+        ...result,
+        sentences: pairTranslationSentences(post.text, result.translation),
+        loading: false,
+      },
+    }
+  } catch (error) {
+    const remainingTranslations = { ...postTranslations.value }
+    delete remainingTranslations[post.id]
+    postTranslations.value = remainingTranslations
+    showMessage(t(userFacingError(error, 'Translation is temporarily unavailable. Please try again later.')), 'error')
+  } finally {
+    translatingPostIds.value = translatingPostIds.value.filter((id) => id !== post.id)
+  }
+}
+
+function summarizePostDraft() {
+  try {
+    summarizedPostSource.value = postText.value
+    postSummary.value = summarizeLocally(postText.value)
+  } catch (error) {
+    postSummary.value = ''
+    summarizedPostSource.value = ''
+    showMessage(t(error.message || 'Could not summarize this text.'), 'error')
+  }
+}
+
+function discardPostSummary() {
+  postSummary.value = ''
+  summarizedPostSource.value = ''
+}
+
+function savePostSummaryAsDraft() {
+  if (!postSummary.value) return
+  const summary = postSummary.value
+  if (!savePostDraft(summary)) {
+    postDraftStorageError.value = true
+    showMessage(t('Could not save your post draft in this browser.'), 'error')
+    return
+  }
+
+  postText.value = summary
+  postDraftStorageError.value = false
+  discardPostSummary()
+  showMessage(t('Summary saved as a local post draft.'))
+}
+
+async function savePostSummaryAsPost() {
+  if (!postSummary.value || savingPostSummary.value) return
+  savingPostSummary.value = true
+  try {
+    await new Promise((resolve) => window.setTimeout(resolve, POST_LOADING_DURATION_MS))
+    if (!await createPost({ text: postSummary.value, image: null, syncStatus: 'local-only' })) {
+      showMessage(t('Could not save this summary as a post.'), 'error')
+      return
+    }
+
+    discardPostSummary()
+    showMessage(t('Summary saved as a new local post.'))
+  } catch {
+    showMessage(t('Could not save this summary as a post.'), 'error')
+  } finally {
+    savingPostSummary.value = false
+  }
+}
+
+async function toggleBackgroundMusic() {
+  if (backgroundMusicBusy.value) return
+  backgroundMusicBusy.value = true
+  try {
+    if (isBackgroundMusicPlaying.value) await stopBackgroundMusic()
+    else await startBackgroundMusic(backgroundMusicVolume.value)
+  } catch (error) {
+    showMessage(t(error.message === 'AUDIO_UNSUPPORTED'
+      ? 'This browser does not support background music.'
+      : 'Could not change the background music setting. Try again.'), 'error')
+  } finally {
+    backgroundMusicBusy.value = false
+  }
+}
+
+async function toggleDailyRefresh() {
+  if (dailyRefreshBusy.value) return
+  dailyRefreshBusy.value = true
+  dailyRefreshError.value = ''
+  try {
+    if (dailyRefreshEnabled.value) {
+      disableDailyRefresh()
+      dailyRefreshEnabled.value = false
+      showMessage(t('Daily refresh disabled.'))
+      return
+    }
+
+    await enableDailyRefresh(() => ({
+      title: t('Writing & Reading'),
+      body: t('The scheduled writing-space refresh is starting now.'),
+    }))
+    dailyRefreshEnabled.value = true
+    showMessage(t('Daily refresh enabled for 9:54 AM and PM.'))
+  } catch (error) {
+    dailyRefreshError.value = userFacingError(error, 'Could not save the refresh setting in this browser.')
+    showMessage(t(dailyRefreshError.value), 'error')
+  } finally {
+    dailyRefreshBusy.value = false
+  }
+}
+
 function copyExternalAiPrompt() {
   const prompt = externalAiPrompt.value
   if (!prompt.trim()) {
@@ -659,8 +987,10 @@ function closeDialog() {
 }
 
 async function openPostDialog(post = null) {
-  if (postSaving.value) return
+  if (postSaving.value || savingPostSummary.value) return
   if (!post || typeof post.id !== 'string') post = null
+  postSummary.value = ''
+  summarizedPostSource.value = ''
   editingPost.value = post
   postEditText.value = post?.text || ''
   postEditImage.value = post?.image ? { ...post.image } : null
@@ -670,8 +1000,14 @@ async function openPostDialog(post = null) {
   postTextArea.value?.focus()
 }
 
+watch(() => route.query.action, (action) => {
+  if (page.value !== 'compose' || action !== 'write-post') return
+  void openPostDialog()
+  void router.replace({ name: 'compose' })
+}, { immediate: true })
+
 function closePostDialog() {
-  if (postSaving.value) return
+  if (postSaving.value || savingPostSummary.value) return
   if (dictating.value) recognition.value?.stop()
   dictating.value = false
   postDialogOpen.value = false
@@ -679,6 +1015,8 @@ function closePostDialog() {
   editingPost.value = null
   postEditText.value = ''
   postEditImage.value = null
+  postSummary.value = ''
+  summarizedPostSource.value = ''
 }
 
 function setActivePostText(value) {
@@ -703,14 +1041,70 @@ async function insertPostEmoji(emoji) {
 }
 
 function updateProfile() {
-  const name = profileForm.value.name.trim()
+  const enteredName = profileForm.value.name.trim()
+  const name = sanitizeProfileName(enteredName)
+  const bio = sanitizeProfileText(profileForm.value.bio)
   if (!name) {
     showMessage('Enter a profile name before saving.', 'warning')
     return
   }
-  workspace.value.profile = { ...profileForm.value, name }
-  showMessage('Profile saved in this browser.')
+  const nextProfile = { ...profileForm.value, name, bio }
+  profileForm.value = nextProfile
+  const changes = ['name', 'bio', 'avatar']
+    .filter((field) => savedProfileSnapshot.value[field] !== nextProfile[field])
+    .map((field) => ({
+      field,
+      before: savedProfileSnapshot.value[field],
+      after: nextProfile[field],
+    }))
+  let historySaved = true
+
+  if (changes.length) {
+    try {
+      profileHistory.value = appendProfileHistoryEntry({
+        id: createId('profile-change'),
+        createdAt: new Date().toISOString(),
+        changes,
+      })
+      profileHistoryError.value = ''
+    } catch {
+      profileHistoryError.value = 'Could not save profile change history in this browser.'
+      historySaved = false
+    }
+  }
+
+  workspace.value.profile = nextProfile
+  profileForm.value = { ...nextProfile }
+  savedProfileSnapshot.value = { ...nextProfile }
+  showMessage(historySaved
+    ? t(changes.length ? 'Profile and change history saved in this browser.' : 'Profile saved in this browser.')
+    : t('Profile saved in this browser, but its change history could not be saved.'), historySaved ? 'success' : 'warning')
   go('editor')
+}
+
+function captureInstallPrompt(event) {
+  event.preventDefault()
+  installPromptEvent = event
+}
+
+async function createDesktopShortcut() {
+  if (desktopShortcutInstalled.value) return
+  if (!installPromptEvent) {
+    showMessage('Chrome does not allow websites to place shortcuts directly on your desktop. Use the Chrome menu > Save and share > Create shortcut.', 'warning')
+    return
+  }
+
+  const promptEvent = installPromptEvent
+  installPromptEvent = null
+  try {
+    await promptEvent.prompt()
+    const choice = await promptEvent.userChoice
+    desktopShortcutInstalled.value = choice.outcome === 'accepted'
+    if (desktopShortcutInstalled.value) showMessage('The app was added to your device.')
+    else showMessage('Shortcut setup was cancelled.', 'warning')
+  } catch {
+    showMessage('Could not open the browser shortcut setup.', 'error')
+  }
 }
 
 function handlePostImage(event) {
@@ -732,13 +1126,14 @@ function handlePostImage(event) {
 }
 
 async function submitPost() {
-  if (postSaving.value || (!activePostText.value.trim() && !activePostImage.value)) return
+  if (postSaving.value || savingPostSummary.value || (!activePostText.value.trim() && !activePostImage.value)) return
   if (dictating.value) recognition.value?.stop()
   dictating.value = false
 
   if (editingPost.value) {
     postSaving.value = true
     try {
+      await new Promise((resolve) => window.setTimeout(resolve, POST_LOADING_DURATION_MS))
       const saved = await persistPostChanges(editingPost.value.id, {
         text: postEditText.value,
         image: postEditImage.value,
@@ -764,6 +1159,7 @@ async function submitPost() {
   const savedOffline = !navigator.onLine
   postSaving.value = true
   try {
+    await new Promise((resolve) => window.setTimeout(resolve, POST_LOADING_DURATION_MS))
     if (!await createPost({
       text: submittedText,
       image: submittedImage,
@@ -774,6 +1170,7 @@ async function submitPost() {
     }
     if (postText.value === submittedText) postText.value = ''
     if (postImage.value === submittedImage) postImage.value = null
+    discardPostSummary()
     postDialogOpen.value = false
     showMessage(savedOffline ? 'Post saved offline. Sync is pending until an upload service is connected.' : 'Post saved in this browser.')
   } finally {
@@ -781,12 +1178,7 @@ async function submitPost() {
   }
 }
 
-function togglePostOptions(postId) {
-  postMenuId.value = postMenuId.value === postId ? '' : postId
-}
-
 function editPost(post) {
-  postMenuId.value = ''
   openPostDialog(post)
 }
 
@@ -802,7 +1194,7 @@ function toggleDictation() {
   }
   try {
     const activeRecognition = new SpeechRecognition()
-    activeRecognition.lang = language.value === 'ta' ? 'ta-IN' : (navigator.language || 'en-US')
+    activeRecognition.lang = getAppLanguage(language.value).locale || navigator.language || 'en-US'
     activeRecognition.continuous = true
     activeRecognition.interimResults = false
     activeRecognition.onresult = (event) => {
@@ -1068,7 +1460,8 @@ function applyFormat(command, value = null) {
   if (editorElement.value && currentArticle.value) commitBody({ currentTarget: editorElement.value })
 }
 
-function saveHighlight() {
+async function saveHighlight() {
+  await highlightsReady
   const text = highlightText.value.trim()
   if (!text || !currentArticle.value) return
   const collection = highlightedCollection.value
@@ -1089,7 +1482,7 @@ function saveHighlight() {
   const next = highlights.value.map((item) => item.id === collection.id
     ? { ...item, articleHighlights: [...(item.articleHighlights || []), entry], updatedAt: new Date().toISOString() }
     : item)
-  if (saveHighlightCollections(next)) {
+  if (await saveHighlightCollections(next)) {
     highlightText.value = ''
     showMessage('Highlight saved.')
   }
@@ -1098,23 +1491,53 @@ function saveHighlight() {
 function openHighlightManager() {
   highlightDraft.value = null
   highlightPreview.value = null
+  highlightPreviewIndex.value = 0
+  if (!highlights.value.length) {
+    startHighlightCollection()
+    return
+  }
   highlightManagerView.value = 'list'
 }
 
 function previewHighlightCollection(collection) {
   highlightPreview.value = collection
+  highlightPreviewIndex.value = 0
   highlightManagerView.value = 'preview'
+}
+
+function selectHighlightPreviewPhoto(index) {
+  const photoCount = highlightPreview.value?.items.length || 0
+  if (!Number.isInteger(index) || index < 0 || index >= photoCount) return
+  highlightPreviewIndex.value = index
+}
+
+function moveHighlightPreviewPhoto(direction) {
+  selectHighlightPreviewPhoto(highlightPreviewIndex.value + direction)
+}
+
+function handleHighlightPreviewTouchStart(event) {
+  highlightPreviewTouchStartX.value = event.changedTouches?.[0]?.clientX ?? null
+}
+
+function handleHighlightPreviewTouchEnd(event) {
+  const startX = highlightPreviewTouchStartX.value
+  const endX = event.changedTouches?.[0]?.clientX
+  highlightPreviewTouchStartX.value = null
+  if (typeof startX !== 'number' || typeof endX !== 'number' || Math.abs(endX - startX) < 40) return
+  moveHighlightPreviewPhoto(endX < startX ? 1 : -1)
 }
 
 function closeHighlightManager() {
   if (highlightPhotosLoading.value) return
   highlightDraft.value = null
   highlightPreview.value = null
+  highlightPreviewIndex.value = 0
   highlightManagerView.value = 'closed'
 }
 
 function startHighlightCollection() {
   highlightPreview.value = null
+  highlightPreviewIndex.value = 0
   const collection = createHighlightCollection()
   highlightDraft.value = { ...collection, title: '', articleHighlights: [] }
   highlightManagerView.value = 'editor'
@@ -1122,6 +1545,7 @@ function startHighlightCollection() {
 
 function editHighlightCollection(collection) {
   highlightPreview.value = null
+  highlightPreviewIndex.value = 0
   highlightDraft.value = {
     ...collection,
     items: collection.items.map((item) => ({ ...item })),
@@ -1191,7 +1615,8 @@ function removeHighlightPhoto(imageId) {
   }
 }
 
-function saveHighlightCollection() {
+async function saveHighlightCollection() {
+  await highlightsReady
   const draft = highlightDraft.value
   if (!draft) return
   const title = draft.title.trim()
@@ -1209,7 +1634,7 @@ function saveHighlightCollection() {
   const next = exists
     ? highlights.value.map((item) => item.id === collection.id ? collection : item)
     : [collection, ...highlights.value]
-  if (saveHighlightCollections(next)) {
+  if (await saveHighlightCollections(next)) {
     selectedCollectionId.value = collection.id
     highlightDraft.value = null
     highlightManagerView.value = 'closed'
@@ -1289,12 +1714,12 @@ function speakSample() {
   }
   window.speechSynthesis.cancel()
   const utterance = new SpeechSynthesisUtterance('This is a sample of text to speech.')
-  utterance.lang = language.value === 'ta' ? 'ta-IN' : 'en-US'
+  utterance.lang = getAppLanguage(language.value).locale
   window.speechSynthesis.speak(utterance)
 }
 
-function articleDate(article) {
-  return formatDate(article.updatedAt, { dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23' }, dateLocale.value)
+function articleDate(article, date = article.updatedAt) {
+  return formatDate(date, { dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23' }, dateLocale.value)
 }
 
 watch(() => currentArticle.value?.id, async () => {
@@ -1310,6 +1735,8 @@ watch(() => workspace.value.profile, (value) => {
 }, { deep: true })
 
 onMounted(() => {
+  window.addEventListener('beforeinstallprompt', captureInstallPrompt)
+  if (page.value === 'compose') scheduleHomeWelcomeCollapse()
   if (!selectedCollectionId.value && highlights.value.length) selectedCollectionId.value = highlights.value[0].id
   mobileViewportQuery.addEventListener('change', updateMobileViewport)
   updateVisualKeyboardInset()
@@ -1318,6 +1745,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('beforeinstallprompt', captureInstallPrompt)
+  window.clearTimeout(homeWelcomeCollapseTimer)
   window.clearTimeout(messageTimer.value)
   recognition.value?.stop()
   mobileViewportQuery.removeEventListener('change', updateMobileViewport)
@@ -1332,8 +1761,56 @@ onBeforeUnmount(() => {
     v-if="page === 'compose'"
     class="page-wrap home-page"
   >
+    <section
+      v-show="!homeWelcomeCollapsed"
+      id="home-welcome-panel"
+      class="home-welcome"
+      aria-labelledby="home-welcome-title"
+    >
+      <span class="eyebrow">
+        {{ t('Writing workspace') }} ·
+        <span class="frameworks-on-typewriter">FRAMEWORKS ON</span>
+      </span>
+      <div class="home-welcome-content">
+        <div>
+          <h1 id="home-welcome-title">
+            {{ t('Welcome back') }}, {{ profileName }}.
+          </h1>
+          <p>{{ t('Capture a quick thought or continue shaping your next article.') }}</p>
+        </div>
+        <v-btn
+          class="home-welcome-minimize"
+          type="button"
+          :aria-label="t('Minimize welcome message')"
+          :title="t('Minimize welcome message')"
+          aria-controls="home-welcome-panel"
+          aria-expanded="true"
+          @click="minimizeHomeWelcome"
+        >
+          <Minimize2
+            :size="19"
+            aria-hidden="true"
+          />
+        </v-btn>
+      </div>
+    </section>
+    <v-btn
+      v-if="homeWelcomeCollapsed"
+      class="home-welcome-toggle"
+      type="button"
+      :aria-label="t('Maximize welcome message')"
+      :title="t('Maximize welcome message')"
+      aria-controls="home-welcome-panel"
+      aria-expanded="false"
+      @click="maximizeHomeWelcome"
+    >
+      <Sparkles
+        :size="19"
+        aria-hidden="true"
+      />
+    </v-btn>
     <section class="home-profile-card surface-card">
-      <button
+      <v-btn
         class="home-profile-trigger"
         type="button"
         @click="go('profile')"
@@ -1341,7 +1818,7 @@ onBeforeUnmount(() => {
         <ProfileAvatar :profile="workspace.profile" />
         <span class="home-profile-copy"><strong>{{ profileName }}</strong><small>Profile account</small></span>
         <ChevronRight :size="18" />
-      </button>
+      </v-btn>
     </section>
     <section
       class="composer-card surface-card"
@@ -1352,51 +1829,75 @@ onBeforeUnmount(() => {
           :profile="workspace.profile"
           size="small"
         />
-        <button
+        <v-btn
           class="composer-open-button"
           type="button"
           :aria-label="t('Write a post')"
           @click="openPostDialog()"
         >
           {{ composerPlaceholder }}
-        </button>
+        </v-btn>
       </div>
       <div class="composer-actions">
-        <button
+        <v-btn
           class="text-button"
           type="button"
           @click="openPostDialog()"
         >
           <ImagePlus :size="17" /> {{ t('Photo') }}
-        </button>
-        <button
+        </v-btn>
+        <v-btn
           class="text-button"
           type="button"
           @click="addArticle"
         >
           <FilePlus2 :size="17" /> {{ t('Write article') }}
-        </button>
+        </v-btn>
       </div>
     </section>
 
-    <section class="content-section home-posts-section">
+    <HomeHighlightsSection
+      id="mobile-highlights"
+      class="mobile-priority-highlights"
+      :collections="highlights"
+      :articles="workspace.articles"
+      :language="language"
+      @open-manager="openHighlightManager"
+      @preview-collection="previewHighlightCollection"
+      @edit-collection="editHighlightCollection"
+      @open-article="openArticle"
+    />
+
+    <section
+      id="recent-posts-section"
+      class="content-section home-posts-section"
+    >
       <div class="section-title-row">
         <h2>{{ t('Recent Posts') }} <span class="count-badge">{{ sortedPosts.length }}</span></h2>
-        <button
+        <v-btn
           v-if="numberedPosts.length > 3"
           class="text-button"
           type="button"
           @click="showAllPosts = !showAllPosts"
         >
           {{ t(showAllPosts ? 'Show Less' : 'See More') }}
-        </button>
+        </v-btn>
       </div>
-      <p
+      <div
         v-if="!sortedPosts.length"
-        class="empty-state"
+        class="home-empty-state"
       >
-        No posts yet. Write something to get started.
-      </p>
+        <p class="empty-state">
+          {{ t('No posts yet. Write something to get started.') }}
+        </p>
+        <v-btn
+          class="text-button home-empty-action"
+          type="button"
+          @click="openPostDialog()"
+        >
+          {{ t('Start writing a post') }} <ChevronRight :size="16" />
+        </v-btn>
+      </div>
       <article
         v-for="{ post, postNumber } in visiblePosts"
         :key="post.id"
@@ -1410,41 +1911,39 @@ onBeforeUnmount(() => {
             />
             <div><strong>{{ profileName }}</strong><small>{{ formatDate(post.createdAt, { dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23' }, dateLocale) }} · {{ t(post.syncStatus === 'pending' ? 'Sync pending' : 'Local post') }} <span class="home-post-number-chip">{{ postNumber }}</span></small></div>
           </div>
-          <button
-            class="icon-button post-copy-button"
-            type="button"
-            :aria-label="t('Copy post')"
-            :title="t('Copy post')"
-            @click="copyPost(post)"
-          >
-            <Copy :size="17" />
-          </button>
-          <button
-            class="icon-button post-options-button"
-            type="button"
-            :aria-label="t('More post options')"
-            :aria-expanded="postMenuId === post.id"
-            @click="togglePostOptions(post.id)"
-          >
-            <MoreVertical :size="18" />
-          </button>
-        </div>
-        <div
-          v-if="postMenuId === post.id"
-          class="post-options-menu"
-          role="group"
-          :aria-label="t('Post options')"
-        >
-          <button
-            type="button"
-            @click="editPost(post)"
-          >
-            <Pencil
-              :size="16"
-              aria-hidden="true"
-            />
-            {{ t('Edit post') }}
-          </button>
+          <div class="post-card-actions">
+            <v-btn
+              class="icon-button post-copy-button"
+              type="button"
+              :aria-label="t('Copy post')"
+              :title="t('Copy post')"
+              @click="copyPost(post)"
+            >
+              <Copy :size="17" />
+            </v-btn>
+            <v-btn
+              class="icon-button post-translate-button"
+              type="button"
+              :disabled="!post.text || translatingPostIds.includes(post.id)"
+              :aria-label="t('Translate post')"
+              :title="t('Translate post')"
+              @click="translatePost(post)"
+            >
+              <Languages :size="18" />
+            </v-btn>
+            <v-btn
+              class="icon-button post-edit-button"
+              type="button"
+              :aria-label="t('Edit post')"
+              :title="t('Edit post')"
+              @click="editPost(post)"
+            >
+              <Pencil
+                :size="18"
+                aria-hidden="true"
+              />
+            </v-btn>
+          </div>
         </div>
         <p
           v-if="post.text"
@@ -1452,6 +1951,48 @@ onBeforeUnmount(() => {
         >
           {{ post.text }}
         </p>
+        <p
+          v-if="postTranslations[post.id]?.loading"
+          class="post-translation"
+          role="status"
+          aria-live="polite"
+        >
+          <Cog
+            class="translation-provider-gear"
+            :class="{ 'is-fallback-gear': postTranslations[post.id]?.stage > 1 }"
+            :size="16"
+            aria-hidden="true"
+          />
+          {{ t(postTranslations[post.id]?.message || 'Translating...') }}
+        </p>
+        <div
+          v-else-if="postTranslations[post.id]?.translation"
+          class="post-translation"
+          :class="{ 'post-translation-sentence-list': postTranslations[post.id]?.sentences }"
+          role="status"
+          aria-live="polite"
+        >
+          <div
+            v-if="postTranslations[post.id]?.sentences"
+            class="post-translation-pairs"
+          >
+            <div
+              v-for="(sentence, index) in postTranslations[post.id].sentences"
+              :key="`${post.id}-translation-${index}`"
+              class="post-translation-pair"
+            >
+              <p class="post-translation-original">
+                <span class="post-translation-label">Original</span>
+                {{ sentence.original }}
+              </p>
+              <p class="post-translation-meaning">
+                <span class="post-translation-label">Meaning</span>
+                {{ sentence.meaning }}
+              </p>
+            </div>
+          </div>
+          <span v-else>{{ postTranslations[post.id].translation }}</span>
+        </div>
         <img
           v-if="post.image?.src"
           class="post-image"
@@ -1461,123 +2002,145 @@ onBeforeUnmount(() => {
       </article>
     </section>
 
-    <HomeHighlightsSection
-      class="mobile-priority-highlights"
-      :collections="highlights"
-      :articles="workspace.articles"
-      :language="language"
-      @open-manager="openHighlightManager"
-      @preview-collection="previewHighlightCollection"
-      @edit-collection="editHighlightCollection"
-      @open-article="openArticle"
-    />
-
     <section class="content-section home-articles-section">
       <div class="section-title-row">
-        <h2>{{ t('Articles') }}</h2><button
+        <h2>{{ t('Articles') }}</h2><v-btn
           class="text-button"
           type="button"
           @click="go('articles')"
         >
           {{ t('See More') }} <ChevronRight :size="16" />
-        </button>
+        </v-btn>
       </div>
       <article
-        v-for="article in activeArticles.slice(0, 4)"
+        v-for="(article, articleIndex) in activeArticles.slice(0, 4)"
         :key="article.id"
         class="article-row surface-card"
       >
-        <button
+        <v-btn
           class="article-row-main"
           type="button"
+          height="auto"
           @click="openArticle(article)"
         >
-          <strong>{{ getArticleTitle(article) }}</strong>
+          <span class="article-card-title-row">
+            <span class="article-card-number">{{ String(articleIndex + 1).padStart(2, '0') }}</span>
+            <strong class="article-card-title">{{ getArticleTitle(article) }}</strong>
+          </span>
           <small>{{ article.status }} · {{ getArticleExcerpt(article.body) || 'No article text yet.' }}</small>
-        </button>
+          <span class="article-row-date">
+            <CalendarDays
+              :size="14"
+              aria-hidden="true"
+            />
+            <time :datetime="article.scheduledAt || article.updatedAt">
+              {{ articleDate(article, article.scheduledAt || article.updatedAt) }}
+            </time>
+          </span>
+        </v-btn>
         <div class="article-row-actions">
-          <button
+          <v-btn
             class="icon-button"
             type="button"
-            :aria-label="bookmarkedIds.includes(article.id) ? 'Remove bookmark' : 'Bookmark article'"
+            :aria-label="t(bookmarkedIds.includes(article.id) ? 'Remove bookmark' : 'Bookmark article')"
+            :title="t(bookmarkedIds.includes(article.id) ? 'Remove bookmark' : 'Bookmark article')"
             @click="toggleBookmark(article.id)"
           >
             <Bookmark
               :size="17"
               :fill="bookmarkedIds.includes(article.id) ? 'currentColor' : 'none'"
             />
-          </button>
-          <button
+          </v-btn>
+          <v-btn
             class="icon-button"
             type="button"
-            :aria-label="shortcutIds.includes(article.id) ? 'Remove from Home Shortcuts' : 'Add to Home Shortcuts'"
+            :aria-label="t(shortcutIds.includes(article.id) ? 'Remove from Home Shortcuts' : 'Add to Home Shortcuts')"
+            :title="t(shortcutIds.includes(article.id) ? 'Remove from Home Shortcuts' : 'Add to Home Shortcuts')"
             @click="toggleShortcut(article.id)"
           >
             <House
               :size="17"
               :fill="shortcutIds.includes(article.id) ? 'currentColor' : 'none'"
             />
-          </button>
-          <button
+          </v-btn>
+          <v-btn
             class="icon-button"
             type="button"
-            :aria-label="article.pinned ? 'Unpin article' : 'Pin article'"
+            :aria-label="t(article.pinned ? 'Unpin article' : 'Pin article')"
+            :title="t(article.pinned ? 'Unpin article' : 'Pin article')"
             @click="togglePin(article)"
           >
             <Pin
               :size="17"
               :fill="article.pinned ? 'currentColor' : 'none'"
             />
-          </button>
-          <button
+          </v-btn>
+          <v-btn
             class="icon-button"
             type="button"
-            aria-label="Archive article"
+            :aria-label="t('Archive article')"
+            :title="t('Archive article')"
             @click="changePost(article.id, 'archive')"
           >
             <Archive :size="17" />
-          </button>
+          </v-btn>
         </div>
       </article>
       <p
         v-if="!activeArticles.length"
         class="empty-state"
       >
-        No articles yet.
+        {{ t('No articles yet') }}
       </p>
+      <v-btn
+        v-if="!activeArticles.length"
+        class="text-button home-empty-action"
+        type="button"
+        @click="addArticle"
+      >
+        {{ t('Start writing an article') }} <ChevronRight :size="16" />
+      </v-btn>
     </section>
 
     <section class="content-section home-shortcuts-section">
       <div class="section-title-row">
-        <h2>Home Shortcuts</h2>
+        <h2>{{ t('Home Shortcuts') }}</h2>
       </div>
       <article
         v-for="article in shortcutArticles"
         :key="article.id"
         class="article-row surface-card"
       >
-        <button
+        <v-btn
           class="article-row-main"
           type="button"
           @click="openArticle(article)"
         >
           <strong>{{ getArticleTitle(article) }}</strong><small>{{ getArticleExcerpt(article.body) || 'No article text yet.' }}</small>
-        </button>
-        <button
+        </v-btn>
+        <v-btn
           class="icon-button"
           type="button"
           aria-label="Remove from Home Shortcuts"
           @click="toggleShortcut(article.id)"
         >
           <X :size="17" />
-        </button>
+        </v-btn>
       </article>
       <p
         v-if="!shortcutArticles.length"
         class="empty-state"
       >
-        Add an article to Home Shortcuts from the Articles page.
+        {{ t('Add an article to Home Shortcuts from the Articles page.') }}
       </p>
+      <v-btn
+        v-if="!shortcutArticles.length"
+        class="text-button home-empty-action"
+        type="button"
+        @click="go('articles')"
+      >
+        {{ t('Browse articles') }} <ChevronRight :size="16" />
+      </v-btn>
     </section>
 
     <HomeHighlightsSection
@@ -1597,59 +2160,514 @@ onBeforeUnmount(() => {
     class="page-wrap narrow-page"
   >
     <div class="page-heading">
-      <span class="eyebrow">{{ t('Writer profile') }}</span><h1>{{ t('Profile') }} &amp; Settings</h1><p>{{ t('Manage the name and introduction shown on your writing profile.') }}</p>
+      <span class="eyebrow">{{ t('Settings') }}</span><h1>{{ t('Writing and reading settings') }}</h1><p>{{ t('Manage how this workspace looks and works.') }}</p>
     </div>
     <section class="surface-card settings-card">
       <div class="settings-section-head">
         <ProfileAvatar
           :profile="profileForm"
           size="large"
-        /><div><h2>{{ profileForm.name || 'Writer' }}</h2><p>Profile account</p></div>
+        />
+        <div>
+          <h2>{{ profileForm.name || t('Writer') }}</h2>
+          <p>Profile account <span class="writer-badge">{{ t('Writer') }}</span></p>
+          <p class="profile-motto">
+            <span>{{ t('Always focus on development') }}</span>
+            <span aria-hidden="true">·</span>
+            <span>{{ t('God book always bad') }}</span>
+          </p>
+        </div>
       </div>
-      <label class="field-label">{{ t('Your name') }}<input
+      <label class="field-label">{{ t('Name your profile') }}<input
         v-model="profileForm.name"
         autocomplete="name"
         maxlength="80"
       ></label>
-      <label class="field-label">Profile avatar<select v-model="profileForm.avatar"><option
-        v-for="avatar in avatarOptions"
-        :key="avatar"
-        :value="avatar"
-      >{{ avatar }}</option></select></label>
       <label class="field-label">{{ t('Short introduction') }}<textarea
         v-model="profileForm.bio"
         rows="3"
         maxlength="500"
         :placeholder="t('A few lines about you')"
       /></label>
-      <button
+      <div class="profile-color-picker">
+        <div class="setting-subsection-heading">
+          <strong>{{ t('Pick a theme color') }}</strong>
+          <small>{{ t('Choose an accent color for this app.') }}</small>
+        </div>
+        <div
+          class="profile-color-grid"
+          role="group"
+          :aria-label="t('Profile color palette')"
+        >
+          <v-btn
+            v-for="color in profileColorOptions"
+            :key="color.value"
+            class="profile-color-option"
+            type="button"
+            :style="{ '--swatch-light': color.light, '--swatch-dark': color.dark }"
+            :aria-label="`${t('Use profile color')} ${t(color.label)}`"
+            :aria-pressed="accentColor === color.value"
+            :title="t(color.label)"
+            @click="accentColor = color.value"
+          >
+            <span class="profile-color-swatch">
+              <Check
+                v-if="accentColor === color.value"
+                :size="18"
+                aria-hidden="true"
+              />
+            </span>
+          </v-btn>
+        </div>
+        <label
+          class="profile-color-option profile-custom-color-option"
+          :class="{ 'is-selected': /^#[\da-f]{6}$/i.test(accentColor) }"
+          :style="{ '--custom-accent-color': customAccentColor }"
+          :aria-label="t('Choose a custom profile color')"
+          :title="t('Choose a custom profile color')"
+        >
+          <input
+            v-model="customAccentColor"
+            class="profile-color-input"
+            type="color"
+            :aria-label="t('Choose a custom profile color')"
+          >
+          <span class="profile-color-swatch profile-custom-color-swatch">
+            <Pipette
+              :size="18"
+              aria-hidden="true"
+            />
+          </span>
+          <span class="profile-custom-color-label">{{ t('Custom color') }}</span>
+          <Check
+            v-if="/^#[\da-f]{6}$/i.test(accentColor)"
+            class="profile-custom-color-check"
+            :size="15"
+            aria-hidden="true"
+          />
+        </label>
+      </div>
+      <section
+        class="navigation-appearance-settings"
+        aria-labelledby="navigation-appearance-title"
+      >
+        <div class="setting-subsection-heading">
+          <strong id="navigation-appearance-title">{{ t('Navigation appearance') }}</strong>
+          <small>{{ t('Choose how navigation looks on mobile and web.') }}</small>
+        </div>
+        <div class="navigation-appearance-control">
+          <div class="setting-subsection-heading">
+            <strong>{{ t('Layout size') }}</strong>
+            <small>{{ t('Adjust navigation icon and tap-target size.') }}</small>
+          </div>
+          <div
+            class="navigation-layout-options"
+            role="group"
+            :aria-label="t('Navigation layout size')"
+          >
+            <button
+              v-for="option in navigationLayoutOptions.filter(({ value }) => NAV_LAYOUT_SIZES.includes(value))"
+              :key="option.value"
+              class="navigation-layout-option"
+              :class="{ 'is-selected': navLayoutSize === option.value }"
+              type="button"
+              :aria-pressed="navLayoutSize === option.value"
+              @click="navLayoutSize = option.value"
+            >
+              <span class="navigation-layout-preview">
+                <House
+                  :size="option.previewSize"
+                  aria-hidden="true"
+                />
+              </span>
+              <span>{{ t(option.label) }}</span>
+            </button>
+          </div>
+        </div>
+        <div class="navigation-appearance-control">
+          <div class="setting-subsection-heading">
+            <strong>{{ t('Icon shape') }}</strong>
+            <small>{{ t('Choose the shape behind navigation icons.') }}</small>
+          </div>
+          <div
+            class="navigation-shape-options"
+            role="group"
+            :aria-label="t('Navigation icon shape')"
+          >
+            <button
+              v-for="shape in NAV_ICON_SHAPES"
+              :key="shape"
+              class="navigation-shape-option"
+              :class="{ 'is-selected': navIconShape === shape }"
+              type="button"
+              :aria-label="`${t('Icon shape')} ${t(navigationShapeLabels[shape])}`"
+              :aria-pressed="navIconShape === shape"
+              :title="t(navigationShapeLabels[shape])"
+              @click="navIconShape = shape"
+            >
+              <span
+                class="navigation-shape-preview"
+                :class="`shape-${shape}`"
+              >
+                <House
+                  :size="18"
+                  aria-hidden="true"
+                />
+              </span>
+              <span>{{ t(navigationShapeLabels[shape]) }}</span>
+            </button>
+          </div>
+        </div>
+        <div class="navigation-appearance-control">
+          <div class="setting-subsection-heading">
+            <strong>{{ t('Navigation names') }}</strong>
+            <small>{{ t('Show text labels or use icons only.') }}</small>
+          </div>
+          <div
+            class="navigation-label-options"
+            role="group"
+            :aria-label="t('Navigation names')"
+          >
+            <button
+              v-for="option in navigationLabelOptions.filter(({ value }) => NAV_LABEL_MODES.includes(value))"
+              :key="option.value"
+              class="navigation-label-option"
+              :class="{ 'is-selected': navLabelMode === option.value }"
+              type="button"
+              :aria-pressed="navLabelMode === option.value"
+              @click="navLabelMode = option.value"
+            >
+              {{ t(option.label) }}
+            </button>
+          </div>
+        </div>
+      </section>
+      <div class="profile-background-music">
+        <div class="setting-subsection-heading profile-background-music-heading">
+          <strong>
+            <Music2
+              :size="18"
+              aria-hidden="true"
+            />
+            {{ t('App-wide background music') }}
+          </strong>
+          <small>{{ t('An original cinematic ambient theme plays across this app after you turn it on. Audio is generated on this device.') }}</small>
+        </div>
+        <div class="profile-shortcut-row">
+          <div>
+            <strong>{{ t(isBackgroundMusicPlaying ? 'Background music is on' : 'Background music is off') }}</strong>
+            <small>{{ t('It continues while you move between pages, but will not autoplay after a refresh.') }}</small>
+          </div>
+          <button
+            class="profile-shortcut-toggle"
+            :class="{ 'is-on': isBackgroundMusicPlaying }"
+            type="button"
+            role="switch"
+            :aria-checked="isBackgroundMusicPlaying"
+            :aria-busy="backgroundMusicBusy"
+            :disabled="backgroundMusicBusy"
+            :aria-label="t(isBackgroundMusicPlaying ? 'Turn background music off' : 'Turn background music on')"
+            @click="toggleBackgroundMusic"
+          >
+            <span aria-hidden="true" />
+          </button>
+        </div>
+        <label class="setting-row">
+          <span>
+            <strong>{{ t('Background music volume') }}</strong>
+            <small>{{ t('Volume is saved in this browser.') }}</small>
+          </span>
+          <div class="font-range-control profile-background-music-volume">
+            <input
+              v-model.number="backgroundMusicVolume"
+              type="range"
+              min="0"
+              max="100"
+              step="5"
+              :aria-label="t('Background music volume')"
+              @input="setBackgroundMusicVolume(backgroundMusicVolume)"
+            >
+            <output>{{ backgroundMusicVolume }}%</output>
+          </div>
+        </label>
+      </div>
+      <div
+        id="daily-refresh-settings"
+        class="profile-background-music profile-daily-refresh"
+      >
+        <div class="setting-subsection-heading profile-background-music-heading">
+          <strong>
+            <RefreshCw
+              :size="18"
+              aria-hidden="true"
+            />
+            {{ t('Daily system refresh') }}
+          </strong>
+          <small>{{ t('At 9:54 AM and 9:54 PM in this device local time, show a browser notification, then reload the whole app after 5 seconds. This works only while the app is open. Save your writing first; unsaved editor work may be lost.') }}</small>
+        </div>
+        <div class="profile-shortcut-row">
+          <div>
+            <strong>{{ t(dailyRefreshEnabled ? 'Daily refresh is on' : 'Daily refresh is off') }}</strong>
+            <small>{{ t('The refresh time follows this device local clock.') }}</small>
+          </div>
+          <button
+            class="profile-shortcut-toggle"
+            :class="{ 'is-on': dailyRefreshEnabled }"
+            type="button"
+            role="switch"
+            :aria-checked="dailyRefreshEnabled"
+            :aria-busy="dailyRefreshBusy"
+            :disabled="dailyRefreshBusy"
+            :aria-label="t(dailyRefreshEnabled ? 'Turn daily refresh off' : 'Turn daily refresh on')"
+            @click="toggleDailyRefresh"
+          >
+            <span aria-hidden="true" />
+          </button>
+        </div>
+        <p
+          v-if="dailyRefreshError"
+          class="profile-history-error"
+          role="alert"
+        >
+          {{ t(dailyRefreshError) }}
+        </p>
+      </div>
+      <div class="profile-avatar-picker">
+        <div class="setting-subsection-heading">
+          <strong>{{ t('Pick an avatar') }}</strong>
+          <small>{{ t('Choose a color or emoji') }}</small>
+        </div>
+        <div
+          class="profile-avatar-grid"
+          role="group"
+          :aria-label="t('Pick an avatar')"
+        >
+          <v-btn
+            v-for="avatar in avatarOptions"
+            :key="avatar.value"
+            class="profile-avatar-option"
+            :class="{ 'is-selected': profileForm.avatar === avatar.value }"
+            type="button"
+            :style="{ '--avatar-background': avatar.background }"
+            :aria-label="`${t('Choose avatar')} ${avatar.value}`"
+            :aria-pressed="profileForm.avatar === avatar.value"
+            @click="profileForm.avatar = avatar.value"
+          >
+            <span>{{ avatar.value }}</span>
+            <Check
+              v-if="profileForm.avatar === avatar.value"
+              class="profile-avatar-check"
+              :size="16"
+              aria-hidden="true"
+            />
+          </v-btn>
+        </div>
+      </div>
+      <div class="profile-shortcut-row">
+        <div>
+          <strong>{{ t('Create desktop shortcut') }}</strong>
+          <small>{{ t('Create a desktop shortcut on your device to access directly to this profile') }}</small>
+        </div>
+        <button
+          class="profile-shortcut-toggle"
+          :class="{ 'is-on': desktopShortcutInstalled }"
+          type="button"
+          :aria-pressed="desktopShortcutInstalled"
+          :disabled="desktopShortcutInstalled"
+          :aria-label="t('Create desktop shortcut')"
+          @click="createDesktopShortcut"
+        >
+          <span aria-hidden="true" />
+        </button>
+      </div>
+      <v-btn
         class="button button-primary"
         type="button"
         @click="updateProfile"
       >
         {{ t('Save profile and continue to editor') }}
-      </button>
+      </v-btn>
+    </section>
+    <section class="surface-card settings-card profile-history-card">
+      <div class="profile-history-heading">
+        <div>
+          <h2>{{ t('Profile change history') }}</h2>
+          <p>{{ t('Profile edits and old/new values are stored in this browser only.') }}</p>
+        </div>
+        <span class="local-badge">{{ t('This browser only') }}</span>
+      </div>
+      <p
+        v-if="profileHistoryError"
+        class="profile-history-error"
+        role="alert"
+      >
+        {{ t(profileHistoryError) }}
+      </p>
+      <div class="profile-history-filters">
+        <label>
+          <span>{{ t('Search values') }}</span>
+          <input
+            v-model="profileHistorySearch"
+            type="search"
+            :placeholder="t('Search before and after values')"
+          >
+        </label>
+        <label>
+          <span>{{ t('Changed field') }}</span>
+          <select v-model="profileHistoryField">
+            <option value="all">{{ t('All fields') }}</option>
+            <option
+              v-for="(label, field) in profileHistoryFieldLabels"
+              :key="field"
+              :value="field"
+            >
+              {{ t(label) }}
+            </option>
+          </select>
+        </label>
+        <label>
+          <span>{{ t('From date') }}</span>
+          <input
+            v-model="profileHistoryFromDate"
+            type="date"
+          >
+        </label>
+        <label>
+          <span>{{ t('To date') }}</span>
+          <input
+            v-model="profileHistoryToDate"
+            type="date"
+          >
+        </label>
+      </div>
+      <p
+        v-if="!profileHistoryError && !profileHistory.length"
+        class="profile-history-empty"
+      >
+        {{ t('No profile changes have been saved yet.') }}
+      </p>
+      <p
+        v-else-if="profileHistory.length && !filteredProfileHistory.length"
+        class="profile-history-empty"
+      >
+        {{ t('No matching profile changes.') }}
+      </p>
+      <ol
+        v-if="filteredProfileHistory.length"
+        class="profile-history-list"
+      >
+        <li
+          v-for="entry in filteredProfileHistory"
+          :key="entry.id"
+          class="profile-history-entry"
+        >
+          <h3>{{ formatDate(entry.createdAt, { dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23' }, dateLocale) }}</h3>
+          <div
+            v-for="change in entry.changes"
+            :key="change.field"
+            class="profile-history-change"
+          >
+            <strong>{{ t(profileHistoryFieldLabels[change.field]) }}</strong>
+            <p><small>{{ t('Before') }}</small><span>{{ change.before || t('Empty') }}</span></p>
+            <p><small>{{ t('After') }}</small><span>{{ change.after || t('Empty') }}</span></p>
+          </div>
+        </li>
+      </ol>
+    </section>
+    <section class="surface-card settings-card device-visit-history-card">
+      <div class="profile-history-heading">
+        <div>
+          <h2>{{ t('Device visit history') }}</h2>
+          <p>{{ t('The app records the opening viewport as Mobile or Web. This separate history has no app-imposed expiry and stays in this browser until its site data is cleared.') }}</p>
+        </div>
+        <span class="local-badge">{{ t('This browser only') }}</span>
+      </div>
+      <p
+        v-if="deviceVisitHistoryError"
+        class="profile-history-error"
+        role="alert"
+      >
+        {{ t(deviceVisitHistoryError) }}
+      </p>
+      <div class="device-visit-groups">
+        <section
+          class="device-visit-group"
+          aria-labelledby="mobile-visit-heading"
+        >
+          <h3 id="mobile-visit-heading">
+            {{ t('Mobile') }} <span class="count-badge">{{ mobileDeviceVisits.length }}</span>
+          </h3>
+          <ol v-if="mobileDeviceVisits.length">
+            <li
+              v-for="visit in mobileDeviceVisits"
+              :key="visit.id"
+            >
+              <strong>{{ t(visit.topicTitle) }}</strong>
+              <time :datetime="visit.createdAt">{{ formatDate(visit.createdAt, { dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23' }, dateLocale) }}</time>
+            </li>
+          </ol>
+          <p
+            v-else
+            class="profile-history-empty"
+          >
+            {{ t('No mobile visits recorded yet.') }}
+          </p>
+        </section>
+        <section
+          class="device-visit-group"
+          aria-labelledby="web-visit-heading"
+        >
+          <h3 id="web-visit-heading">
+            {{ t('Web') }} <span class="count-badge">{{ webDeviceVisits.length }}</span>
+          </h3>
+          <ol v-if="webDeviceVisits.length">
+            <li
+              v-for="visit in webDeviceVisits"
+              :key="visit.id"
+            >
+              <strong>{{ t(visit.topicTitle) }}</strong>
+              <time :datetime="visit.createdAt">{{ formatDate(visit.createdAt, { dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23' }, dateLocale) }}</time>
+            </li>
+          </ol>
+          <p
+            v-else
+            class="profile-history-empty"
+          >
+            {{ t('No web visits recorded yet.') }}
+          </p>
+        </section>
+      </div>
     </section>
     <section class="surface-card settings-card">
       <h2>{{ t('Display') }} Settings</h2>
       <div class="setting-row">
         <div><strong>{{ t('Visibility') }}</strong><small>Private — articles stay in this browser.</small></div><span class="local-badge">Private</span>
       </div>
-      <label class="setting-row"><span><strong>{{ t('Language') }}</strong><small>Choose the language for app labels.</small></span><select
+      <label class="setting-row"><span><strong>{{ t('Language') }}</strong><small>Choose the target language for post translations.</small></span><select
         v-model="language"
         :aria-label="t('Choose language')"
-      ><option value="en">English</option><option value="ta">தமிழ்</option></select></label>
-      <div class="setting-row">
-        <div><strong>Appearance</strong><small>Choose a light or dark workspace.</small></div><button
-          class="button button-secondary"
-          type="button"
-          @click="theme = theme === 'dark' ? 'light' : 'dark'"
-        >
-          {{ theme === 'dark' ? 'Dark' : 'Light' }}
-        </button>
+      ><option
+        v-for="option in APP_LANGUAGES"
+        :key="option.code"
+        :value="option.code"
+      >{{ option.label }}</option></select></label>
+      <div class="setting-row appearance-setting-row">
+        <div><strong>Appearance</strong><small>Choose a classic light or dark color theme.</small></div>
+        <v-select
+          v-model="theme"
+          :items="APP_THEME_OPTIONS"
+          item-title="title"
+          item-value="value"
+          density="compact"
+          hide-details
+          aria-label="Appearance theme"
+        />
       </div>
       <details class="additional-settings">
-        <summary>Additional Settings</summary>
+        <summary>{{ t('App preferences and accessibility') }}</summary>
+        <p class="settings-capability-note">
+          {{ t('These preferences affect this app only. Browser settings such as graphics acceleration and operating-system proxy settings must be changed in Chrome or your device settings.') }}
+        </p>
         <label class="setting-row">
           <span>
             <strong>{{ t('Display zoom') }}</strong>
@@ -1666,22 +2684,132 @@ onBeforeUnmount(() => {
             >{{ t(zoom.label) }}</option>
           </select>
         </label>
-        <label class="setting-row"><span><strong>{{ t('Font family') }}</strong><small>{{ t('Choose the app font.') }}</small></span><select
-          v-model="accessibility.fontFamily"
-          :aria-label="t('Font family')"
-        ><option
-          v-for="font in fontFamilyOptions"
-          :key="font.value"
-          :value="font.value"
-        >{{ font.label }}</option></select></label>
-        <label class="setting-row"><span><strong>Font size</strong><small>Make text easier to read.</small></span><input
-          v-model.number="accessibility.fontScale"
-          type="range"
-          min="0.9"
-          max="1.3"
-          step="0.1"
-          aria-label="Font size"
-        ></label>
+        <div class="setting-subsection-heading">
+          <strong>{{ t('Customize fonts') }}</strong>
+          <small>{{ t('These font choices change this app, not your browser settings.') }}</small>
+        </div>
+        <label class="setting-row">
+          <span>
+            <strong>{{ t('Standard font') }}</strong>
+            <small>{{ t('Default font for app content.') }}</small>
+          </span>
+          <select
+            v-model="accessibility.standardFont"
+            :aria-label="t('Standard font')"
+          >
+            <option
+              v-for="font in fontFamilyOptions"
+              :key="font.value"
+              :value="font.value"
+            >{{ font.label }}</option>
+          </select>
+        </label>
+        <p
+          class="font-setting-preview"
+          :style="{ fontFamily: getFontFamilyOption(accessibility.standardFont).css }"
+        >
+          Aa Bb 123 — Standard
+        </p>
+        <label class="setting-row">
+          <span>
+            <strong>{{ t('Serif font') }}</strong>
+            <small>{{ t('Used for quoted text.') }}</small>
+          </span>
+          <select
+            v-model="accessibility.serifFont"
+            :aria-label="t('Serif font')"
+          >
+            <option
+              v-for="font in serifFontOptions"
+              :key="font.value"
+              :value="font.value"
+            >{{ font.label }}</option>
+          </select>
+        </label>
+        <p
+          class="font-setting-preview"
+          :style="{ fontFamily: getFontFamilyOption(accessibility.serifFont, serifFontOptions).css }"
+        >
+          Aa Bb 123 — Serif
+        </p>
+        <label class="setting-row">
+          <span>
+            <strong>{{ t('Sans-serif font') }}</strong>
+            <small>{{ t('Used for buttons and form controls.') }}</small>
+          </span>
+          <select
+            v-model="accessibility.sansSerifFont"
+            :aria-label="t('Sans-serif font')"
+          >
+            <option
+              v-for="font in sansSerifFontOptions"
+              :key="font.value"
+              :value="font.value"
+            >{{ font.label }}</option>
+          </select>
+        </label>
+        <p
+          class="font-setting-preview"
+          :style="{ fontFamily: getFontFamilyOption(accessibility.sansSerifFont, sansSerifFontOptions).css }"
+        >
+          Aa Bb 123 — Sans-serif
+        </p>
+        <label class="setting-row">
+          <span>
+            <strong>{{ t('Fixed-width font') }}</strong>
+            <small>{{ t('Used for code and fixed-width text.') }}</small>
+          </span>
+          <select
+            v-model="accessibility.fixedWidthFont"
+            :aria-label="t('Fixed-width font')"
+          >
+            <option
+              v-for="font in fixedWidthFontOptions"
+              :key="font.value"
+              :value="font.value"
+            >{{ font.label }}</option>
+          </select>
+        </label>
+        <p
+          class="font-setting-preview"
+          :style="{ fontFamily: getFontFamilyOption(accessibility.fixedWidthFont, fixedWidthFontOptions).css }"
+        >
+          Aa Bb 123 — Fixed width
+        </p>
+        <label class="setting-row">
+          <span>
+            <strong>{{ t('Font size') }}</strong>
+            <small>{{ t('Scale app text.') }}</small>
+          </span>
+          <div class="font-range-control">
+            <input
+              v-model.number="accessibility.fontScale"
+              type="range"
+              min="0.9"
+              max="1.3"
+              step="0.1"
+              :aria-label="t('Font size')"
+            >
+            <output>{{ Math.round(accessibility.fontScale * 100) }}%</output>
+          </div>
+        </label>
+        <label class="setting-row">
+          <span>
+            <strong>{{ t('Minimum font size') }}</strong>
+            <small>{{ t('Set the smallest base text size in this app.') }}</small>
+          </span>
+          <div class="font-range-control">
+            <input
+              v-model.number="accessibility.minimumFontSize"
+              type="range"
+              min="0"
+              max="22"
+              step="1"
+              :aria-label="t('Minimum font size')"
+            >
+            <output>{{ accessibility.minimumFontSize }} px</output>
+          </div>
+        </label>
         <label class="setting-checkbox"><input
           v-model="accessibility.boldText"
           type="checkbox"
@@ -1715,31 +2843,31 @@ onBeforeUnmount(() => {
           type="checkbox"
         > {{ t('Reduce movement on the screen') }}</label>
         <div class="setting-row">
-          <span><strong>Text-to-speech</strong><small>Use a voice available in this browser.</small></span><button
+          <span><strong>Text-to-speech</strong><small>Use a voice available in this browser.</small></span><v-btn
             class="button button-secondary"
             type="button"
             @click="speakSample"
           >
             {{ t('Test text-to-speech') }}
-          </button>
+          </v-btn>
         </div>
         <p>Article drafts, posts, bookmarks, and profile settings are saved locally in this browser. Publishing and scheduling only update local status.</p>
       </details>
       <div class="session-actions">
-        <button
+        <v-btn
           class="button button-secondary"
           type="button"
           @click="setSessionStatus('locked')"
         >
           Lock writing space
-        </button>
-        <button
+        </v-btn>
+        <v-btn
           class="button button-secondary"
           type="button"
           @click="setSessionStatus('signed-out')"
         >
           Sign out locally
-        </button>
+        </v-btn>
       </div>
     </section>
     <section class="surface-card settings-card browser-storage-card">
@@ -1748,14 +2876,14 @@ onBeforeUnmount(() => {
           <h2>{{ t('Browser storage') }}</h2>
           <p>{{ t('Estimated storage for this site on this device. The browser controls the quota.') }}</p>
         </div>
-        <button
+        <v-btn
           class="button button-secondary"
           type="button"
           :disabled="browserStorageEstimate.status === 'loading'"
           @click="refreshBrowserStorageEstimate"
         >
           {{ t(browserStorageEstimate.status === 'loading' ? 'Checking...' : 'Refresh estimate') }}
-        </button>
+        </v-btn>
       </div>
       <div
         v-if="browserStorageEstimate.status === 'ready'"
@@ -1779,6 +2907,21 @@ onBeforeUnmount(() => {
         {{ t('This browser does not provide a storage estimate.') }}
       </p>
     </section>
+    <section class="surface-card settings-card">
+      <div class="browser-storage-heading">
+        <div>
+          <h2>{{ t('Changelog') }}</h2>
+          <p>{{ t('See recent updates to this writing and reading workspace.') }}</p>
+        </div>
+        <v-btn
+          class="button button-secondary"
+          type="button"
+          @click="go('changelog')"
+        >
+          {{ t('View updates') }}
+        </v-btn>
+      </div>
+    </section>
   </div>
 
   <div
@@ -1794,7 +2937,7 @@ onBeforeUnmount(() => {
         <p>{{ t('Write and edit your article. Your draft is saved in this browser.') }}</p>
       </div>
       <div class="editor-heading-actions">
-        <button
+        <v-btn
           v-if="mobileViewport"
           class="button button-secondary one-hand-toggle"
           type="button"
@@ -1802,38 +2945,38 @@ onBeforeUnmount(() => {
           @click="oneHandMode = !oneHandMode"
         >
           {{ t(oneHandMode ? 'One-hand mode on' : 'One-hand typing') }}
-        </button>
+        </v-btn>
         <div
           v-if="mobileViewport && oneHandMode"
           class="one-hand-side-controls"
           role="group"
           :aria-label="t('Toolbar side')"
         >
-          <button
+          <v-btn
             type="button"
             :class="{ selected: oneHandSide === 'left' }"
             :aria-pressed="oneHandSide === 'left'"
             @click="oneHandSide = 'left'"
           >
             {{ t('Left') }}
-          </button>
-          <button
+          </v-btn>
+          <v-btn
             type="button"
             :class="{ selected: oneHandSide === 'right' }"
             :aria-pressed="oneHandSide === 'right'"
             @click="oneHandSide = 'right'"
           >
             {{ t('Right') }}
-          </button>
+          </v-btn>
         </div>
-        <button
+        <v-btn
           class="button button-secondary editor-manage-button"
           type="button"
           @click="go('articles')"
         >
           {{ t('Manage') }} {{ t('Articles') }}
-        </button>
-        <button
+        </v-btn>
+        <v-btn
           class="button button-secondary focus-mode-toggle"
           :class="{ 'is-active': focusMode }"
           type="button"
@@ -1855,14 +2998,14 @@ onBeforeUnmount(() => {
             class="focus-mode-indicator"
             aria-hidden="true"
           />
-        </button>
+        </v-btn>
       </div>
     </div>
     <template v-if="currentArticle">
       <section class="writing-intention-prompt">
         <div class="editor-info-heading">
           <strong>{{ t('Write with good intent') }}</strong>
-          <button
+          <v-btn
             class="editor-info-button"
             type="button"
             :aria-label="t(writingIntentOpen ? 'Hide writing guidance' : 'Show writing guidance')"
@@ -1872,7 +3015,7 @@ onBeforeUnmount(() => {
             @click="writingIntentOpen = !writingIntentOpen"
           >
             <span aria-hidden="true">i</span>
-          </button>
+          </v-btn>
         </div>
         <div
           v-if="writingIntentOpen"
@@ -1886,7 +3029,7 @@ onBeforeUnmount(() => {
       <section class="editor-review-checklist">
         <div class="editor-info-heading">
           <strong>{{ t('Review before publishing') }} · {{ completedReviewCount }}/{{ reviewItems.length }}</strong>
-          <button
+          <v-btn
             class="editor-info-button"
             type="button"
             :aria-label="t(reviewChecklistOpen ? 'Hide review checklist' : 'Show review checklist')"
@@ -1896,7 +3039,7 @@ onBeforeUnmount(() => {
             @click="reviewChecklistOpen = !reviewChecklistOpen"
           >
             <span aria-hidden="true">i</span>
-          </button>
+          </v-btn>
         </div>
         <div
           v-if="reviewChecklistOpen"
@@ -1953,27 +3096,27 @@ onBeforeUnmount(() => {
               />
             </summary>
             <div class="format-style-menu-panel">
-              <button
+              <v-btn
                 type="button"
                 @click="applyBlockStyle('p')"
               >
                 {{ t('Normal') }}
-              </button>
-              <button
+              </v-btn>
+              <v-btn
                 type="button"
                 @click="applyBlockStyle('h2')"
               >
                 {{ t('Heading') }}
-              </button>
-              <button
+              </v-btn>
+              <v-btn
                 type="button"
                 @click="applyBlockStyle('h3')"
               >
                 {{ t('Subheading') }}
-              </button>
+              </v-btn>
             </div>
           </details>
-          <button
+          <v-btn
             type="button"
             :aria-label="t('Undo')"
             :title="t('Undo')"
@@ -1981,8 +3124,8 @@ onBeforeUnmount(() => {
             @click="undoEditorBody"
           >
             <Undo2 :size="17" />
-          </button>
-          <button
+          </v-btn>
+          <v-btn
             type="button"
             :aria-label="t('Redo')"
             :title="t('Redo')"
@@ -1990,43 +3133,43 @@ onBeforeUnmount(() => {
             @click="redoEditorBody"
           >
             <Redo2 :size="17" />
-          </button>
-          <button
+          </v-btn>
+          <v-btn
             type="button"
             aria-label="Bold"
             @click="applyFormat('bold')"
           >
             <strong>B</strong>
-          </button>
-          <button
+          </v-btn>
+          <v-btn
             type="button"
             aria-label="Italic"
             @click="applyFormat('italic')"
           >
             <em>I</em>
-          </button>
-          <button
+          </v-btn>
+          <v-btn
             type="button"
             aria-label="Bulleted list"
             @click="applyFormat('insertUnorderedList')"
           >
             • List
-          </button>
-          <button
+          </v-btn>
+          <v-btn
             type="button"
             aria-label="Numbered list"
             @click="applyFormat('insertOrderedList')"
           >
             1. List
-          </button>
-          <button
+          </v-btn>
+          <v-btn
             type="button"
             aria-label="Quote"
             @click="applyFormat('formatBlock', 'blockquote')"
           >
             Quote
-          </button>
-          <button
+          </v-btn>
+          <v-btn
             class="desktop-format-control"
             type="button"
             :aria-label="t('Code block')"
@@ -2038,8 +3181,8 @@ onBeforeUnmount(() => {
               :size="17"
               aria-hidden="true"
             />
-          </button>
-          <button
+          </v-btn>
+          <v-btn
             class="desktop-format-control"
             type="button"
             :aria-label="t('Horizontal line')"
@@ -2051,8 +3194,8 @@ onBeforeUnmount(() => {
               :size="17"
               aria-hidden="true"
             />
-          </button>
-          <button
+          </v-btn>
+          <v-btn
             class="desktop-format-control"
             type="button"
             :aria-label="t('Insert link')"
@@ -2064,8 +3207,8 @@ onBeforeUnmount(() => {
               :size="17"
               aria-hidden="true"
             />
-          </button>
-          <button
+          </v-btn>
+          <v-btn
             class="desktop-format-control"
             type="button"
             :aria-label="t('Insert image')"
@@ -2077,7 +3220,7 @@ onBeforeUnmount(() => {
               :size="17"
               aria-hidden="true"
             />
-          </button>
+          </v-btn>
           <form
             v-if="linkEditorOpen"
             class="article-link-editor"
@@ -2097,18 +3240,18 @@ onBeforeUnmount(() => {
               @keydown.esc="linkEditorOpen = false"
             >
             <div class="article-link-editor-actions">
-              <button
+              <v-btn
                 type="button"
                 @click="linkEditorOpen = false"
               >
                 {{ t('Cancel') }}
-              </button>
-              <button
+              </v-btn>
+              <v-btn
                 class="button-primary"
                 type="submit"
               >
                 {{ t('Insert') }}
-              </button>
+              </v-btn>
             </div>
           </form>
         </div>
@@ -2137,7 +3280,7 @@ onBeforeUnmount(() => {
             :aria-label="t('Mention suggestions')"
             :style="mentionPickerPosition"
           >
-            <button
+            <v-btn
               v-for="(candidate, index) in mentionCandidates"
               :id="`article-mention-option-${index}`"
               :key="candidate"
@@ -2148,7 +3291,7 @@ onBeforeUnmount(() => {
               @click="selectMention(candidate)"
             >
               @{{ candidate }}
-            </button>
+            </v-btn>
           </div>
           <input
             ref="articleImageInput"
@@ -2165,50 +3308,50 @@ onBeforeUnmount(() => {
         />
         <div class="editor-actions">
           <div class="editor-action-group editor-action-secondary">
-            <button
+            <v-btn
               class="button button-secondary"
               type="button"
               @click="openDialog('preview')"
             >
               Preview
-            </button>
-            <button
+            </v-btn>
+            <v-btn
               class="button button-secondary"
               type="button"
               @click="go('seo', currentArticle.id)"
             >
               SEO settings
-            </button>
-            <button
+            </v-btn>
+            <v-btn
               class="button button-secondary"
               type="button"
               @click="copyArticle(currentArticle)"
             >
               <Copy :size="16" /> Copy
-            </button>
-            <button
+            </v-btn>
+            <v-btn
               class="button button-secondary"
               type="button"
               @click="downloadArticle(currentArticle)"
             >
               Download .txt
-            </button>
+            </v-btn>
           </div>
           <div class="editor-action-group editor-action-primary">
-            <button
+            <v-btn
               class="button button-secondary"
               type="button"
               @click="changePost(currentArticle.id, 'schedule')"
             >
               <Clock3 :size="16" /> Schedule
-            </button>
-            <button
+            </v-btn>
+            <v-btn
               class="button button-primary"
               type="button"
               @click="changePost(currentArticle.id, 'publish')"
             >
               <Send :size="16" /> Publish locally
-            </button>
+            </v-btn>
           </div>
         </div>
         <div class="highlight-tools">
@@ -2217,13 +3360,13 @@ onBeforeUnmount(() => {
             v-if="!highlights.length"
             class="highlight-new-row"
           >
-            <button
+            <v-btn
               class="text-button"
               type="button"
               @click="startHighlightCollection"
             >
               <Plus :size="16" /> Create a collection
-            </button>
+            </v-btn>
           </div>
           <div
             v-else
@@ -2245,21 +3388,21 @@ onBeforeUnmount(() => {
               v-model="highlightText"
               placeholder="Paste text to save"
             >
-            <button
+            <v-btn
               class="button button-secondary"
               type="button"
               :disabled="!highlightText.trim()"
               @click="saveHighlight"
             >
               Save
-            </button>
-            <button
+            </v-btn>
+            <v-btn
               class="text-button"
               type="button"
               @click="startHighlightCollection"
             >
               <Plus :size="16" /> New collection
-            </button>
+            </v-btn>
           </div>
         </div>
       </section>
@@ -2268,13 +3411,13 @@ onBeforeUnmount(() => {
       v-else
       class="surface-card empty-state"
     >
-      <h2>No article is open</h2><button
+      <h2>No article is open</h2><v-btn
         class="button button-primary"
         type="button"
         @click="addArticle"
       >
         Create new article
-      </button>
+      </v-btn>
     </section>
   </div>
 
@@ -2284,14 +3427,14 @@ onBeforeUnmount(() => {
   >
     <div class="page-heading page-heading-row">
       <div><span class="eyebrow">Your writing</span><h1>{{ page === 'archive' ? 'Archive' : page === 'bookmarks' ? 'Bookmarks' : 'Articles' }}</h1><p>{{ page === 'archive' ? 'Restore articles or permanently discard a draft.' : page === 'bookmarks' ? 'Your saved articles.' : 'Manage drafts and locally published articles.' }}</p></div>
-      <button
+      <v-btn
         v-if="page === 'articles'"
         class="button button-primary"
         type="button"
         @click="addArticle"
       >
         <FilePlus2 :size="16" /> New article
-      </button>
+      </v-btn>
     </div>
     <div
       v-if="page === 'articles'"
@@ -2299,7 +3442,7 @@ onBeforeUnmount(() => {
       role="group"
       aria-label="Filter articles"
     >
-      <button
+      <v-btn
         v-for="filter in ['all', 'draft', 'scheduled', 'published']"
         :key="filter"
         type="button"
@@ -2307,25 +3450,38 @@ onBeforeUnmount(() => {
         @click="articleFilter = filter"
       >
         {{ filter === 'all' ? 'All' : filter }}
-      </button>
+      </v-btn>
     </div>
     <div class="article-list">
       <article
-        v-for="article in visibleArticles"
+        v-for="(article, articleIndex) in visibleArticles"
         :key="article.id"
         class="article-list-card surface-card"
       >
-        <button
+        <v-btn
           class="article-list-main"
           type="button"
+          height="auto"
           @click="openArticle(article)"
         >
-          <span class="article-list-title">{{ getArticleTitle(article) }}</span>
+          <span class="article-card-title-row">
+            <span class="article-card-number">{{ String(articleIndex + 1).padStart(2, '0') }}</span>
+            <span class="article-list-title">{{ getArticleTitle(article) }}</span>
+          </span>
           <span class="article-list-excerpt">{{ getArticleExcerpt(article.body) || 'Article body has not been added yet.' }}</span>
-          <span class="article-list-meta">{{ article.status }} · {{ articleDate(article) }}</span>
-        </button>
+          <span class="article-list-meta">{{ t(article.status) }}</span>
+          <span class="article-list-date">
+            <CalendarDays
+              :size="14"
+              aria-hidden="true"
+            />
+            <time :datetime="article.scheduledAt || article.updatedAt">
+              {{ articleDate(article, article.scheduledAt || article.updatedAt) }}
+            </time>
+          </span>
+        </v-btn>
         <div class="article-list-actions">
-          <button
+          <v-btn
             class="icon-button"
             type="button"
             :aria-label="bookmarkedIds.includes(article.id) ? 'Remove bookmark' : 'Bookmark article'"
@@ -2335,8 +3491,8 @@ onBeforeUnmount(() => {
               :size="17"
               :fill="bookmarkedIds.includes(article.id) ? 'currentColor' : 'none'"
             />
-          </button>
-          <button
+          </v-btn>
+          <v-btn
             class="icon-button"
             type="button"
             :aria-label="shortcutIds.includes(article.id) ? 'Remove from Home Shortcuts' : 'Add to Home Shortcuts'"
@@ -2346,8 +3502,8 @@ onBeforeUnmount(() => {
               :size="17"
               :fill="shortcutIds.includes(article.id) ? 'currentColor' : 'none'"
             />
-          </button>
-          <button
+          </v-btn>
+          <v-btn
             v-if="page !== 'archive'"
             class="icon-button"
             type="button"
@@ -2358,8 +3514,8 @@ onBeforeUnmount(() => {
               :size="17"
               :fill="article.pinned ? 'currentColor' : 'none'"
             />
-          </button>
-          <button
+          </v-btn>
+          <v-btn
             v-if="page === 'archive'"
             class="icon-button"
             type="button"
@@ -2367,8 +3523,8 @@ onBeforeUnmount(() => {
             @click="changePost(article.id, 'restore')"
           >
             <RotateCcw :size="17" />
-          </button>
-          <button
+          </v-btn>
+          <v-btn
             v-else
             class="icon-button"
             type="button"
@@ -2376,8 +3532,8 @@ onBeforeUnmount(() => {
             @click="changePost(article.id, 'archive')"
           >
             <Archive :size="17" />
-          </button>
-          <button
+          </v-btn>
+          <v-btn
             v-if="article.status === 'draft'"
             class="icon-button danger-icon"
             type="button"
@@ -2385,7 +3541,7 @@ onBeforeUnmount(() => {
             @click="changePost(article.id, 'discard')"
           >
             <Trash2 :size="17" />
-          </button>
+          </v-btn>
         </div>
       </article>
       <p
@@ -2430,13 +3586,13 @@ onBeforeUnmount(() => {
       <div class="seo-preview">
         <small>Local search preview</small><strong>{{ currentArticle.seoTitle || getArticleTitle(currentArticle) }}</strong><span>{{ currentArticle.seoDescription || articleBodyText }}</span>
       </div>
-      <button
+      <v-btn
         class="button button-primary"
         type="button"
         @click="go('editor', currentArticle.id)"
       >
         Back to editor
-      </button>
+      </v-btn>
     </section>
     <p
       v-else
@@ -2464,25 +3620,25 @@ onBeforeUnmount(() => {
         v-html="formattedBody"
       />
       <div class="editor-actions">
-        <button
+        <v-btn
           class="button button-secondary"
           type="button"
           @click="openArticle(currentArticle)"
         >
           Edit
-        </button><button
+        </v-btn><v-btn
           class="button button-secondary"
           type="button"
           @click="copyArticle(currentArticle)"
         >
           Copy text
-        </button><button
+        </v-btn><v-btn
           class="button button-primary"
           type="button"
           @click="printArticle(currentArticle)"
         >
           Save as PDF
-        </button>
+        </v-btn>
       </div>
     </article>
     <p
@@ -2555,14 +3711,14 @@ onBeforeUnmount(() => {
           alt=""
         >
         <span>{{ externalAiImage.name }}</span>
-        <button
+        <v-btn
           class="icon-button"
           type="button"
           :aria-label="t('Remove image')"
           @click="externalAiImage = null"
         >
           <X :size="16" />
-        </button>
+        </v-btn>
       </div>
       <label
         v-if="externalAiImage"
@@ -2587,24 +3743,24 @@ onBeforeUnmount(() => {
       </div>
       <div class="external-ai-main-actions">
         <div class="external-ai-secondary-actions">
-          <button
+          <v-btn
             class="button button-secondary ai-hover-button"
             type="button"
             @click="copyExternalAiPrompt"
           >
             <Copy :size="16" />
             {{ t('Copy prompt') }}
-          </button>
-          <button
+          </v-btn>
+          <v-btn
             class="text-button"
             type="button"
             :disabled="!externalAiPrompt"
             @click="externalAiPrompt = ''"
           >
             {{ t('Clear prompt') }}
-          </button>
+          </v-btn>
         </div>
-        <button
+        <v-btn
           class="button button-primary external-ai-search-button ai-hover-button"
           type="button"
           :disabled="externalAiPromptSearching || !externalAiPrompt.trim()"
@@ -2620,7 +3776,7 @@ onBeforeUnmount(() => {
             <Search :size="16" />
             {{ t(mobileViewport ? 'Choose an AI' : 'Send to all 3 AIs') }}
           </template>
-        </button>
+        </v-btn>
       </div>
     </section>
     <AiProviderPicker
@@ -2649,14 +3805,14 @@ onBeforeUnmount(() => {
         </span>
         <h2>{{ provider.name }}</h2>
         <p>{{ t('Open in a new tab.') }}</p>
-        <button
+        <v-btn
           class="button button-secondary ai-hover-button"
           type="button"
           @click="openExternalAiTools([provider])"
         >
           <ExternalLink :size="16" />
           {{ t('Open') }}
-        </button>
+        </v-btn>
       </article>
     </section>
   </div>
@@ -2666,13 +3822,13 @@ onBeforeUnmount(() => {
     class="page-wrap narrow-page"
   >
     <section class="surface-card empty-state">
-      <h1>Page not found</h1><button
+      <h1>Page not found</h1><v-btn
         class="button button-primary"
         type="button"
         @click="go('compose')"
       >
         Back to home
-      </button>
+      </v-btn>
     </section>
   </div>
 
@@ -2683,6 +3839,7 @@ onBeforeUnmount(() => {
   >
     <section
       class="app-dialog surface-card post-create-dialog"
+      :class="{ 'is-post-saving': postSaving }"
       role="dialog"
       aria-modal="true"
       aria-labelledby="post-dialog-title"
@@ -2693,15 +3850,15 @@ onBeforeUnmount(() => {
         <h2 id="post-dialog-title">
           {{ t(editingPost ? 'Edit post' : 'Create post') }}
         </h2>
-        <button
+        <v-btn
           class="icon-button"
           type="button"
           :aria-label="t('Close dialog')"
-          :disabled="postSaving"
+          :disabled="postSaving || savingPostSummary"
           @click="closePostDialog"
         >
           <X :size="18" />
-        </button>
+        </v-btn>
       </div>
       <div class="post-modal-author">
         <ProfileAvatar
@@ -2720,6 +3877,66 @@ onBeforeUnmount(() => {
         :disabled="postSaving"
         @input="updateActivePostText"
       />
+      <v-btn
+        v-if="!editingPost"
+        class="button button-secondary post-summary-trigger"
+        type="button"
+        :disabled="postSaving || savingPostSummary || !postText.trim()"
+        @click="summarizePostDraft"
+      >
+        <Sparkles
+          :size="17"
+          aria-hidden="true"
+        />
+        {{ t('Summarize locally') }}
+      </v-btn>
+      <section
+        v-if="postSummary"
+        class="post-summary-preview"
+        aria-labelledby="post-summary-title"
+        :aria-busy="savingPostSummary"
+      >
+        <h3 id="post-summary-title">
+          {{ t('Local summary preview') }}
+        </h3>
+        <p>{{ postSummary }}</p>
+        <small>{{ t('This extractive summary selects key sentences on this device. It is not AI and does not send your writing online.') }}</small>
+        <div
+          v-if="savingPostSummary"
+          class="post-progress"
+          role="status"
+          aria-live="polite"
+        >
+          <LoadingDots />
+          <span>{{ t('Posting...') }}</span>
+        </div>
+        <div class="post-summary-actions">
+          <v-btn
+            class="button button-secondary"
+            type="button"
+            :disabled="savingPostSummary"
+            @click="savePostSummaryAsDraft"
+          >
+            {{ t('Save as draft') }}
+          </v-btn>
+          <v-btn
+            class="button button-primary"
+            type="button"
+            :disabled="savingPostSummary"
+            @click="savePostSummaryAsPost"
+          >
+            {{ t(savingPostSummary ? 'Saving summary...' : 'Save as new post') }}
+          </v-btn>
+          <v-btn
+            class="text-button"
+            type="button"
+            :disabled="savingPostSummary"
+            @click="discardPostSummary"
+          >
+            {{ t('Cancel') }}
+          </v-btn>
+        </div>
+      </section>
       <p
         v-if="postDraftStorageError"
         class="post-local-note"
@@ -2742,7 +3959,7 @@ onBeforeUnmount(() => {
           :src="activePostImage.src"
           :alt="activePostImage.name || t('Post image')"
         >
-        <button
+        <v-btn
           class="icon-button"
           type="button"
           :aria-label="t('Remove image')"
@@ -2750,7 +3967,7 @@ onBeforeUnmount(() => {
           @click="editingPost ? postEditImage = null : postImage = null"
         >
           <X :size="16" />
-        </button>
+        </v-btn>
       </div>
       <div
         v-if="postSaving"
@@ -2759,12 +3976,12 @@ onBeforeUnmount(() => {
         aria-live="polite"
       >
         <LoadingDots />
-        <span>{{ t('Saving post...') }}</span>
+        <span>{{ t('Posting...') }}</span>
       </div>
       <div class="post-add-toolbar">
         <strong>{{ t('Add to your post') }}</strong>
         <div class="post-add-actions">
-          <button
+          <v-btn
             class="icon-button post-add-photo"
             type="button"
             :aria-label="t('Add an image')"
@@ -2772,8 +3989,8 @@ onBeforeUnmount(() => {
             @click="imageInput?.click()"
           >
             <ImagePlus :size="20" />
-          </button>
-          <button
+          </v-btn>
+          <v-btn
             class="icon-button post-add-mic"
             type="button"
             :aria-label="t(dictating ? 'Stop dictation' : 'Voice dictation')"
@@ -2782,8 +3999,8 @@ onBeforeUnmount(() => {
             @click="toggleDictation"
           >
             <Mic :size="20" />
-          </button>
-          <button
+          </v-btn>
+          <v-btn
             class="icon-button post-add-emoji"
             type="button"
             :aria-label="t('Add an emoji')"
@@ -2792,7 +4009,7 @@ onBeforeUnmount(() => {
             @click="emojiPickerOpen = !emojiPickerOpen"
           >
             <Smile :size="20" />
-          </button>
+          </v-btn>
         </div>
       </div>
       <div
@@ -2801,7 +4018,7 @@ onBeforeUnmount(() => {
         role="group"
         :aria-label="t('Choose an emoji')"
       >
-        <button
+        <v-btn
           v-for="emoji in postEmojis"
           :key="emoji"
           class="post-emoji-option"
@@ -2810,16 +4027,16 @@ onBeforeUnmount(() => {
           @click="insertPostEmoji(emoji)"
         >
           {{ emoji }}
-        </button>
+        </v-btn>
       </div>
-      <button
+      <v-btn
         class="button button-primary post-submit-button"
         type="button"
-        :disabled="postSaving || (!postText.trim() && !postImage)"
+        :disabled="postSaving || savingPostSummary || (!postText.trim() && !postImage)"
         @click="submitPost"
       >
         {{ t(editingPost ? 'Save changes' : 'Post') }}
-      </button>
+      </v-btn>
       <p class="post-local-note">
         {{ t('This creates a local post in this browser only.') }}
       </p>
@@ -2848,22 +4065,22 @@ onBeforeUnmount(() => {
         <h2 id="highlight-manager-title">
           {{ t('Edit highlights') }}
         </h2>
-        <button
+        <v-btn
           class="icon-button"
           type="button"
           :aria-label="t('Close dialog')"
           @click="closeHighlightManager"
         >
           <X :size="18" />
-        </button>
+        </v-btn>
       </div>
-      <button
+      <v-btn
         class="button button-primary highlight-add-button"
         type="button"
         @click="startHighlightCollection"
       >
         <Plus :size="17" /> {{ t('Add new') }}
-      </button>
+      </v-btn>
       <div
         v-if="highlights.length"
         class="highlight-manager-list"
@@ -2873,7 +4090,7 @@ onBeforeUnmount(() => {
           :key="collection.id"
           class="highlight-manager-item"
         >
-          <button
+          <v-btn
             class="highlight-manager-item-preview"
             type="button"
             @click="previewHighlightCollection(collection)"
@@ -2898,14 +4115,14 @@ onBeforeUnmount(() => {
               :size="18"
               aria-hidden="true"
             />
-          </button>
-          <button
+          </v-btn>
+          <v-btn
             class="button button-secondary highlight-manager-edit"
             type="button"
             @click="editHighlightCollection(collection)"
           >
             {{ t('Edit') }}
-          </button>
+          </v-btn>
         </div>
       </div>
       <p
@@ -2932,35 +4149,95 @@ onBeforeUnmount(() => {
         <h2 id="highlight-preview-title">
           {{ highlightPreview.title }}
         </h2>
-        <button
+        <v-btn
           class="icon-button"
           type="button"
           :aria-label="t('Close dialog')"
           @click="closeHighlightManager"
         >
           <X :size="18" />
-        </button>
+        </v-btn>
       </div>
       <p class="highlight-preview-hint">
         {{ t('Preview') }}
       </p>
       <div
         v-if="highlightPreview.items.length"
-        class="highlight-preview-gallery"
+        class="highlight-carousel"
+        role="group"
+        :aria-label="t('Highlight photos')"
+        tabindex="0"
+        @keydown.left.prevent="moveHighlightPreviewPhoto(-1)"
+        @keydown.right.prevent="moveHighlightPreviewPhoto(1)"
+        @touchstart.passive="handleHighlightPreviewTouchStart"
+        @touchend.passive="handleHighlightPreviewTouchEnd"
       >
         <figure
-          v-for="image in highlightPreview.items"
-          :key="image.id"
-          class="highlight-preview-image"
+          class="highlight-carousel-slide"
+          role="group"
+          :aria-label="`${highlightPreviewIndex + 1} / ${highlightPreview.items.length}`"
         >
           <img
-            :src="image.src"
-            :alt="image.name || t('Highlight image')"
+            :src="highlightPreview.items[highlightPreviewIndex].src"
+            :alt="highlightPreview.items[highlightPreviewIndex].name || t('Highlight image')"
           >
-          <figcaption v-if="image.name">
-            {{ image.name }}
+          <figcaption v-if="highlightPreview.items[highlightPreviewIndex].name">
+            {{ highlightPreview.items[highlightPreviewIndex].name }}
           </figcaption>
         </figure>
+        <div class="highlight-carousel-controls">
+          <v-btn
+            v-if="highlightPreview.items.length > 1"
+            class="highlight-carousel-button highlight-carousel-previous"
+            type="button"
+            :aria-label="t('Previous photo')"
+            :disabled="highlightPreviewIndex === 0"
+            @click="moveHighlightPreviewPhoto(-1)"
+          >
+            <ChevronLeft
+              :size="20"
+              aria-hidden="true"
+            />
+          </v-btn>
+          <div class="highlight-carousel-control-center">
+            <div
+              v-if="highlightPreview.items.length > 1"
+              class="highlight-carousel-indicators"
+              role="group"
+              :aria-label="t('Choose photo')"
+            >
+              <v-btn
+                v-for="(image, index) in highlightPreview.items"
+                :key="image.id"
+                class="highlight-carousel-indicator"
+                :class="{ 'is-active': index === highlightPreviewIndex }"
+                type="button"
+                :aria-label="`${t('Show photo')} ${index + 1}`"
+                :aria-pressed="index === highlightPreviewIndex"
+                @click="selectHighlightPreviewPhoto(index)"
+              />
+            </div>
+            <span
+              class="highlight-carousel-count"
+              aria-live="polite"
+            >
+              {{ highlightPreviewIndex + 1 }} / {{ highlightPreview.items.length }}
+            </span>
+          </div>
+          <v-btn
+            v-if="highlightPreview.items.length > 1"
+            class="highlight-carousel-button highlight-carousel-next"
+            type="button"
+            :aria-label="t('Next photo')"
+            :disabled="highlightPreviewIndex === highlightPreview.items.length - 1"
+            @click="moveHighlightPreviewPhoto(1)"
+          >
+            <ChevronRight
+              :size="20"
+              aria-hidden="true"
+            />
+          </v-btn>
+        </div>
       </div>
       <blockquote
         v-for="quote in highlightPreview.articleHighlights || []"
@@ -2970,20 +4247,20 @@ onBeforeUnmount(() => {
         <p>{{ quote.text }}</p><cite>{{ quote.articleTitle }}</cite>
       </blockquote>
       <div class="dialog-actions">
-        <button
+        <v-btn
           class="button button-secondary"
           type="button"
           @click="openHighlightManager"
         >
           {{ t('Back') }}
-        </button>
-        <button
+        </v-btn>
+        <v-btn
           class="button button-primary"
           type="button"
           @click="editHighlightCollection(highlightPreview)"
         >
           {{ t('Edit') }}
-        </button>
+        </v-btn>
       </div>
     </section>
   </div>
@@ -3000,7 +4277,7 @@ onBeforeUnmount(() => {
       aria-labelledby="highlight-editor-title"
     >
       <div class="highlight-editor-heading">
-        <button
+        <v-btn
           class="icon-button"
           type="button"
           :aria-label="t('Back to highlights')"
@@ -3008,11 +4285,11 @@ onBeforeUnmount(() => {
           @click="returnToHighlightList"
         >
           <ChevronLeft :size="19" />
-        </button>
+        </v-btn>
         <h2 id="highlight-editor-title">
-          {{ t('Edit highlight collection') }}
+          {{ t(highlights.some((item) => item.id === highlightDraft.id) ? 'Edit highlight collection' : 'Create a highlight') }}
         </h2>
-        <button
+        <v-btn
           class="icon-button"
           type="button"
           :aria-label="t('Close dialog')"
@@ -3020,7 +4297,7 @@ onBeforeUnmount(() => {
           @click="closeHighlightManager"
         >
           <X :size="18" />
-        </button>
+        </v-btn>
       </div>
       <div class="highlight-cover-field">
         <strong>{{ t('Cover') }}</strong>
@@ -3030,7 +4307,7 @@ onBeforeUnmount(() => {
           :src="highlightDraft.items[0].src"
           :alt="highlightDraft.items[0].name || t('Highlight image')"
         >
-        <button
+        <v-btn
           v-else
           class="highlight-editor-cover highlight-editor-cover-empty"
           type="button"
@@ -3039,7 +4316,7 @@ onBeforeUnmount(() => {
         >
           <ImagePlus :size="20" />
           {{ t('Add photos') }}
-        </button>
+        </v-btn>
       </div>
       <label class="highlight-title-field">
         <span>{{ t('Title') }}</span>
@@ -3053,14 +4330,14 @@ onBeforeUnmount(() => {
       </label>
       <div class="highlight-photo-heading">
         <strong>{{ t('Photos') }} ({{ highlightDraft.items.length }}/8)</strong>
-        <button
+        <v-btn
           class="button button-secondary"
           type="button"
           :disabled="highlightPhotosLoading || highlightDraft.items.length >= 8"
           @click="highlightImageInput?.click()"
         >
           <Plus :size="16" /> {{ t('Add more') }}
-        </button>
+        </v-btn>
       </div>
       <div
         v-if="highlightDraft.items.length"
@@ -3075,7 +4352,7 @@ onBeforeUnmount(() => {
             :src="image.src"
             :alt="image.name || t('Highlight image')"
           >
-          <button
+          <v-btn
             class="icon-button"
             type="button"
             :aria-label="`${t('Remove image')}: ${image.name || t('Highlight image')}`"
@@ -3083,7 +4360,7 @@ onBeforeUnmount(() => {
             @click="removeHighlightPhoto(image.id)"
           >
             <X :size="16" />
-          </button>
+          </v-btn>
         </div>
       </div>
       <p
@@ -3102,22 +4379,22 @@ onBeforeUnmount(() => {
         @change="handleHighlightPhotos"
       >
       <div class="dialog-actions">
-        <button
+        <v-btn
           class="button button-secondary"
           type="button"
           :disabled="highlightPhotosLoading"
           @click="returnToHighlightList"
         >
           {{ t('Cancel') }}
-        </button>
-        <button
+        </v-btn>
+        <v-btn
           class="button button-primary"
           type="button"
           :disabled="highlightPhotosLoading || !highlightDraft.title.trim() || (!highlightDraft.items.length && !highlightDraft.articleHighlights.length)"
           @click="saveHighlightCollection"
         >
           {{ t('Save') }}
-        </button>
+        </v-btn>
       </div>
     </section>
   </div>
@@ -3136,14 +4413,14 @@ onBeforeUnmount(() => {
       <div class="dialog-title-row">
         <h2 :id="`dialog-${dialog.type}-title`">
           {{ dialog.type === 'preview' ? 'Article preview' : dialog.type === 'discard' ? 'Discard draft?' : dialog.type === 'schedule' ? 'Schedule article' : 'Publish locally?' }}
-        </h2><button
+        </h2><v-btn
           class="icon-button"
           type="button"
           aria-label="Close dialog"
           @click="closeDialog"
         >
           <X :size="18" />
-        </button>
+        </v-btn>
       </div>
       <template v-if="selectedArticle">
         <template v-if="dialog.type === 'preview'">
@@ -3154,37 +4431,37 @@ onBeforeUnmount(() => {
             Preview only. Your article remains saved in this browser.
           </p>
           <div class="dialog-actions">
-            <button
+            <v-btn
               class="button button-secondary"
               type="button"
               @click="closeDialog"
             >
               Close
-            </button><button
+            </v-btn><v-btn
               class="button button-primary"
               type="button"
               @click="closeDialog(); openArticle(selectedArticle)"
             >
               Edit article
-            </button>
+            </v-btn>
           </div>
         </template>
         <template v-else-if="dialog.type === 'discard'">
           <p>Discard “{{ getArticleTitle(selectedArticle) }}”? This removes the draft from this browser.</p>
           <div class="dialog-actions">
-            <button
+            <v-btn
               class="button button-secondary"
               type="button"
               @click="closeDialog"
             >
               Cancel
-            </button><button
+            </v-btn><v-btn
               class="button button-danger"
               type="button"
               @click="resolveDialog"
             >
               Discard draft
-            </button>
+            </v-btn>
           </div>
         </template>
         <template v-else-if="dialog.type === 'schedule'">
@@ -3194,37 +4471,37 @@ onBeforeUnmount(() => {
             type="datetime-local"
           ></label>
           <div class="dialog-actions">
-            <button
+            <v-btn
               class="button button-secondary"
               type="button"
               @click="closeDialog"
             >
               Cancel
-            </button><button
+            </v-btn><v-btn
               class="button button-primary"
               type="button"
               @click="resolveDialog"
             >
               Save schedule
-            </button>
+            </v-btn>
           </div>
         </template>
         <template v-else>
           <p>Save “{{ getArticleTitle(selectedArticle) }}” as published in this browser? This does not publish to a website or social network.</p>
           <div class="dialog-actions">
-            <button
+            <v-btn
               class="button button-secondary"
               type="button"
               @click="closeDialog"
             >
               Cancel
-            </button><button
+            </v-btn><v-btn
               class="button button-primary"
               type="button"
               @click="resolveDialog"
             >
               <Check :size="16" /> Publish locally
-            </button>
+            </v-btn>
           </div>
         </template>
       </template>
